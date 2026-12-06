@@ -8,6 +8,4 @@ class Completion(models.Model):
     completed_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        constraints = [
-            models.UniqueConstraint(fields=["user", "lesson"], name="abacus_user_lesson_once")
-        ]
+        constraints = [models.UniqueConstraint(fields=["user", "lesson"], name="abacus_user_lesson_once")]
