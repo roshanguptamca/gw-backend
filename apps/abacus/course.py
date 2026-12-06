@@ -1,3 +1,6 @@
+from .examples import EXAMPLES
+
+
 # The expected answers stay on the server. Lesson slugs are permanent progress keys.
 LEVELS = (
     ("first-steps", "First Steps", "Eerste stappen", (
@@ -49,7 +52,8 @@ def catalog():
         {"id": key, "title": {"en": en, "nl": nl}, "lessons": [
             {"id": lesson[0], "title": {"en": lesson[1], "nl": lesson[2]},
              "instruction": {"en": lesson[3], "nl": lesson[4]},
-             "question": {"en": lesson[5], "nl": lesson[6]}}
+             "question": {"en": lesson[5], "nl": lesson[6]},
+             "example": dict(zip(("en", "nl"), EXAMPLES[lesson[0]], strict=True))}
             for lesson in lessons
         ]}
         for key, en, nl, lessons in LEVELS

@@ -51,8 +51,8 @@ def test_catalog_is_complete_and_bilingual(family):
     assert len(lessons) == len(LESSONS)
     assert set(LESSONS) == {lesson["id"] for lesson in lessons}
     for lesson in lessons:
-        assert set(lesson) == {"id", "title", "instruction", "question"}
-        for field in ("title", "instruction", "question"):
+        assert set(lesson) == {"id", "title", "instruction", "question", "example"}
+        for field in ("title", "instruction", "question", "example"):
             assert set(lesson[field]) == {"en", "nl"}
             assert all(lesson[field].values())
 
