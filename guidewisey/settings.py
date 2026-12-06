@@ -69,6 +69,7 @@ INSTALLED_APPS = [
     "apps.contact",
     "apps.driving_theory",
     "apps.dutch_practice.apps.DutchPracticeConfig",
+    "apps.abacus",
     "apps.resumes",
     "apps.jobs",
     "apps.ai_services",
