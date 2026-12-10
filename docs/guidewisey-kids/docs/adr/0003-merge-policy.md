@@ -1,2 +1,0 @@
-# ADR 0003 — Delivery authorization
-Status: accepted by owner on 2026-12-10. Merge completed Kids PRs without waiting for manual owner review, subject to required checks and verified scope. Do not bypass branch protections, merge unrelated PRs, deploy production or enable billing under this authorization. Record test evidence and blockers in each PR.
