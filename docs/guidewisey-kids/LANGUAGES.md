@@ -1,0 +1,2 @@
+# Locales
+Supported BCP 47 tags: hi, en, mr, gu, nl, bn, ta, te. UI, narration and subtitle selections independent. Localized titles/descriptions; English fallback labeled when translation unavailable. UTF-8, locale-aware typography and formatting, native-language review, subtitle WebVTT, audio track labels and explicit missing-track states. Hindi and English first for pilot production if needed; all eight required for final pilot acceptance. Do not claim translation exists before review. No account needed; optional local device preference.
