@@ -1,5 +1,8 @@
+import os
 from typing import Literal
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, HTTPException
+import psycopg
+from storage import fetch_published
 from pydantic import BaseModel
 from catalogue import Record, list_published
 
@@ -37,5 +40,9 @@ def episodes(
     limit: int = Query(20, ge=1, le=50),
     offset: int = Query(0, ge=0),
 ) -> list[Episode]:
-    # Deliberately empty until approved content storage is implemented.
-    return [Episode.model_validate(row) for row in list_published(RECORDS, locale, category, limit, offset)]
+    dsn = os.getenv('KIDS_DATABASE_URL')
+    try:
+        rows = fetch_published(dsn, locale, category, limit, offset) if dsn else list_published(RECORDS, locale, category, limit, offset)
+    except psycopg.Error:
+        raise HTTPException(status_code=503, detail='Catalogue temporarily unavailable') from None
+    return [Episode.model_validate(row) for row in rows]
