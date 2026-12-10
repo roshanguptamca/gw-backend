@@ -1,0 +1,2 @@
+# Contributing
+Use feature branches, small PRs, explicit acceptance criteria, tests and docs. Python: typed code, pytest and lint; TypeScript: strict mode, lint and browser tests. Pin dependencies/lockfiles; no secrets, real child data or unlicensed assets. Update PROJECT_STATUS and CHANGELOG and relevant ADRs. Document test commands and actual results, not assumed results. Review accessibility, privacy, security, cost and backward compatibility. No merge/deploy without owner-approved process.
