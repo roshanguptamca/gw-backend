@@ -1,0 +1,2 @@
+# Public frontend prototype
+Dependency-free HTML/CSS/JS shell for validating the API contract before the Next.js implementation. Serve through the same origin as the API (reverse proxy required); no analytics, accounts, external scripts or media playback yet. Eight content locale choices, English UI only. Empty/error/loading states and safe text rendering. Move to independent frontend repository and implement Next.js, localized UI and accessible video playback before launch. Browser testing pending.
