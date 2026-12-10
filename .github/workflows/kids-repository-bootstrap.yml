@@ -1,0 +1,42 @@
+name: Bootstrap GuideWisey Kids repositories
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: guidewisey-kids-bootstrap
+  cancel-in-progress: false
+jobs:
+  bootstrap:
+    if: github.ref == 'refs/heads/main' && github.actor == 'roshanguptamca'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create missing private repositories
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GW_KIDS_REPO_BOOTSTRAP_TOKEN }}
+          GH_PROMPT_DISABLED: '1'
+        run: |
+          set -euo pipefail
+          owner=roshanguptamca
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Configure GW_KIDS_REPO_BOOTSTRAP_TOKEN first."
+            exit 1
+          fi
+          [[ "$(gh api user --jq .login)" == "$owner" ]] || {
+            echo "::error::Token must belong to the intended owner."
+            exit 1
+          }
+          for suffix in backend frontend studio assets; do
+            name="gw-kids-$suffix"
+            if visibility=$(gh api "repos/$owner/$name" --jq .visibility); then
+              [[ "$visibility" == private ]] || {
+                echo "::error::$name exists but is not private. No changes made to it."
+                exit 1
+              }
+              echo "$name already exists."
+            else
+              gh repo create "$owner/$name" --private --add-readme --description "GuideWisey Kids $suffix"
+              [[ "$(gh api "repos/$owner/$name" --jq .visibility)" == private ]]
+            fi
+          done
