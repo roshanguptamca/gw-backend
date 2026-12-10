@@ -1,7 +1,10 @@
 import psycopg
 from psycopg.rows import dict_row
 
-def fetch_published(dsn: str, locale: str, category: str | None, limit: int, offset: int) -> list[dict]:
+
+def fetch_published(
+    dsn: str, locale: str, category: str | None, limit: int, offset: int
+) -> list[dict]:
     with psycopg.connect(dsn, connect_timeout=3, row_factory=dict_row) as conn:
         with conn.cursor() as cur:
             cur.execute("SET LOCAL statement_timeout = '3000ms'")
