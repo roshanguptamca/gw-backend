@@ -1,5 +1,6 @@
 from catalogue import Record, list_published
 
+
 def test_filter_and_fallback():
     records = (
         Record("2", "draft", "stories", {"en": "Draft"}, 300, False),
