@@ -1,6 +1,7 @@
 from typing import Literal
 from fastapi import FastAPI, Query
 from pydantic import BaseModel
+from catalogue import Record, list_published
 
 Locale = Literal["hi", "en", "mr", "gu", "nl", "bn", "ta", "te"]
 Category = Literal["stories", "maths", "science", "languages", "coding", "discovery"]
@@ -16,6 +17,8 @@ class Episode(BaseModel):
     media_url: str | None = None
     audio_locales: list[Locale]
     subtitle_locales: list[Locale]
+
+RECORDS: tuple[Record, ...] = ()
 
 app = FastAPI(title="GuideWisey Kids", version="0.1.0", docs_url=None, redoc_url=None)
 
@@ -35,4 +38,4 @@ def episodes(
     offset: int = Query(0, ge=0),
 ) -> list[Episode]:
     # Deliberately empty until approved content storage is implemented.
-    return []
+    return [Episode.model_validate(row) for row in list_published(RECORDS, locale, category, limit, offset)]
