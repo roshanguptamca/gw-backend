@@ -590,7 +590,11 @@ class SecureWiseScanSerializer(serializers.ModelSerializer):
         from .services.public_website import is_public_check
 
         return not is_public_check(obj) and obj.status in (
-            "failed", "cancelled", "completed_with_warnings", "completed", "completed_partial"
+            "failed",
+            "cancelled",
+            "completed_with_warnings",
+            "completed",
+            "completed_partial",
         )
 
     def get_error_message(self, obj):
