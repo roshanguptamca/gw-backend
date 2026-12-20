@@ -1574,6 +1574,7 @@ class ScanViewSet(viewsets.ModelViewSet):
     def public_https_check(self, request):
         """Queue a bounded, credential-free public metadata check, not an assessment."""
         from django.db import connection
+
         from rest_framework.exceptions import PermissionDenied
 
         from .services import public_website
