@@ -10,7 +10,7 @@ import uuid
 from datetime import timedelta
 from pathlib import Path
 
-from django.db import close_old_connections
+from django.db import DatabaseError, close_old_connections
 from django.db.models import Q
 from django.utils import timezone
 
@@ -43,7 +43,6 @@ WORKER_CAPABILITIES = (
     "container",
     "docker_runtime",
     "autopentest_openapi_contract",
-    "autopentest_authenticated_api",
 )
 STALE_CLAIM_AFTER = timedelta(minutes=30)
 WORKER_HEARTBEAT_SECONDS = 15
@@ -228,6 +227,11 @@ def _worker_supports_pentest(registration: SecureWiseWorkerRegistration, session
             return False
         execution_mode = config.get("execution_mode")
         if execution_mode == "authenticated_api":
+            if (
+                metrics.get("worker_profile") != "autopentest_api"
+                and str(session.repository_id) != autopentest_api_repository_id()
+            ):
+                return False
             required = {"autopentest_authenticated_api", "docker_daemon"}
         elif execution_mode == "authenticated_browser":
             required = {"playwright", "docker_daemon"}
@@ -235,6 +239,9 @@ def _worker_supports_pentest(registration: SecureWiseWorkerRegistration, session
             return False
     elif session.mode == "authenticated_api":
         required = {"autopentest_authenticated_api", "docker_daemon"}
+        if metrics.get("worker_profile") != "autopentest_api":
+            if str(session.repository_id) != autopentest_api_repository_id():
+                return False
         if session.experimental_low_resource and EXPERIMENTAL_LOW_RESOURCE_CAPABILITY in capabilities:
             required = {EXPERIMENTAL_LOW_RESOURCE_CAPABILITY, "docker_daemon"}
     elif session.mode == "authenticated_browser":
@@ -272,12 +279,63 @@ EXPERIMENTAL_CRASH_MESSAGE = (
     "The worker stopped responding while running this experimental low-resource assessment (most likely "
     "out of memory or a crash). It was not retried automatically and no results were produced."
 )
+STALE_EXECUTION_MESSAGE = "Worker lease expired during execution; manual retry is required."
+
+
+def _fail_stale_running_jobs(now, stale_before) -> None:
+    """Fail interrupted executions instead of replaying potentially non-idempotent assessments."""
+    public = Q(scanner_metadata__has_key="public_https_metadata") & Q(scanner_metadata__public_https_metadata=True)
+    SecureWiseScan.objects.filter(
+        status__in=tuple(status for status in _SCAN_ACTIVE_STATUSES if status != "worker_claimed"),
+        worker_claimed_at__lt=stale_before,
+    ).exclude(public).update(
+        status="failed",
+        completed_at=now,
+        worker_claimed_at=None,
+        error_message=STALE_EXECUTION_MESSAGE,
+        updated_at=now,
+    )
+    SecureWiseScan.objects.filter(
+        public,
+        status__in=_SCAN_ACTIVE_STATUSES,
+        worker_claimed_at__lt=stale_before,
+    ).update(
+        status="failed",
+        completed_at=now,
+        worker_claimed_at=None,
+        error_message="Public check worker stopped responding; not retried automatically.",
+        updated_at=now,
+    )
+    if not (is_lightweight_worker() or is_website_passive_worker()):
+        PentestSession.objects.filter(
+            status="running",
+            worker_claimed_at__lt=stale_before,
+            experimental_low_resource=True,
+        ).update(
+            status="failed",
+            completed_at=now,
+            worker_claimed_at=None,
+            error_message=EXPERIMENTAL_CRASH_MESSAGE,
+            updated_at=now,
+        )
+        PentestSession.objects.filter(
+            status="running",
+            worker_claimed_at__lt=stale_before,
+            experimental_low_resource=False,
+        ).update(
+            status="failed",
+            completed_at=now,
+            worker_claimed_at=None,
+            error_message=STALE_EXECUTION_MESSAGE,
+            updated_at=now,
+        )
 
 
 def claim_next_job(worker_id: str = "") -> tuple[str, str] | None:
     """Claim the oldest queued scan or AutoPentest session."""
     now = timezone.now()
     stale_before = now - STALE_CLAIM_AFTER
+    _fail_stale_running_jobs(now, stale_before)
     registration = None
     if worker_id:
         registration = SecureWiseWorkerRegistration.objects.filter(worker_id=worker_id, status="online").first()
@@ -292,13 +350,46 @@ def claim_next_job(worker_id: str = "") -> tuple[str, str] | None:
             if metrics.get("worker_profile") != "website_passive":
                 return None
         if registration.active_job_id:
-            if registration.active_job_started_at and registration.active_job_started_at < stale_before:
+            if not registration.active_job_started_at or registration.active_job_started_at < stale_before:
                 SecureWiseWorkerRegistration.objects.filter(
                     worker_id=worker_id,
                     active_job_id=registration.active_job_id,
                     active_job_started_at=registration.active_job_started_at,
                 ).update(active_job_id="", active_job_type="", active_job_started_at=None)
                 registration.refresh_from_db()
+            if registration.active_job_id:
+                active_model = {
+                    "scan": SecureWiseScan,
+                    "pentest": PentestSession,
+                }.get(registration.active_job_type)
+                if active_model is None:
+                    SecureWiseWorkerRegistration.objects.filter(
+                        worker_id=worker_id,
+                        active_job_id=registration.active_job_id,
+                        active_job_type=registration.active_job_type,
+                    ).update(active_job_id="", active_job_type="", active_job_started_at=None)
+                    return None
+            if registration.active_job_id:
+                active_job = active_model.objects.filter(
+                    id=registration.active_job_id,
+                ).first()
+                if (
+                    active_job is None
+                    or active_job.status
+                    not in (
+                        {"worker_claimed"} if registration.active_job_type == "scan" else {"worker_claimed", "running"}
+                    )
+                    or (
+                        active_job.status == "worker_claimed"
+                        and (active_job.worker_claimed_at is None or active_job.worker_claimed_at < stale_before)
+                    )
+                ):
+                    SecureWiseWorkerRegistration.objects.filter(
+                        worker_id=worker_id,
+                        active_job_id=registration.active_job_id,
+                        active_job_type=registration.active_job_type,
+                    ).update(active_job_id="", active_job_type="", active_job_started_at=None)
+                    registration.refresh_from_db()
             if registration.active_job_id:
                 return None
     elif is_autopentest_api_worker() or is_website_passive_worker():
@@ -313,11 +404,7 @@ def claim_next_job(worker_id: str = "") -> tuple[str, str] | None:
         if is_website_passive_worker() and job_type == "pentest":
             continue
         eligible = model.objects.filter(
-            Q(status="queued")
-            | (
-                Q(status__in=_SCAN_ACTIVE_STATUSES if job_type == "scan" else ("worker_claimed", "running"))
-                & Q(worker_claimed_at__lt=stale_before)
-            )
+            Q(status="queued") | (Q(status="worker_claimed") & Q(worker_claimed_at__lt=stale_before))
         )
         if job_type == "scan" and not _worker_can_run_url_scan(worker_id):
             eligible = eligible.filter(target_url="")
@@ -328,15 +415,6 @@ def claim_next_job(worker_id: str = "") -> tuple[str, str] | None:
             if not (is_website_passive_worker() and public_https_enabled()):
                 eligible = eligible.exclude(public)
             else:
-                # A stale public check may have already sent its one request. Never replay it.
-                model.objects.filter(
-                    public, status__in=_SCAN_ACTIVE_STATUSES, worker_claimed_at__lt=stale_before
-                ).update(
-                    status="failed",
-                    completed_at=now,
-                    worker_claimed_at=None,
-                    error_message="Public check worker stopped responding; not retried automatically.",
-                )
                 eligible = eligible.exclude(public & ~Q(status="queued"))
         if is_website_passive_worker() and job_type == "scan":
             eligible = eligible.filter(
@@ -402,8 +480,7 @@ def claim_next_job(worker_id: str = "") -> tuple[str, str] | None:
             return None
     claim_filter = Q(status="queued")
     if old_status != "queued":
-        active_statuses = _SCAN_ACTIVE_STATUSES if job_type == "scan" else ("worker_claimed", "running")
-        claim_filter = Q(status=old_status, status__in=active_statuses, worker_claimed_at__lt=stale_before)
+        claim_filter = Q(status="worker_claimed", worker_claimed_at__lt=stale_before)
     claimed = model.objects.filter(Q(id=job_id) & claim_filter).update(status="worker_claimed", worker_claimed_at=now)
     if claimed != 1 and registration:
         release_worker_job(worker_id, str(job_id))
@@ -453,9 +530,12 @@ def _refresh_job_lease(stop: threading.Event, job_type: str, job_id: str, worker
     while not stop.wait(WORKER_HEARTBEAT_SECONDS):
         close_old_connections()
         now = timezone.now()
-        model.objects.filter(id=job_id, status__in=active_statuses).update(worker_claimed_at=now)
-        if worker_id:
-            SecureWiseWorkerRegistration.objects.filter(worker_id=worker_id, active_job_id=job_id).update(
-                last_seen_at=now,
-                active_job_started_at=now,
-            )
+        try:
+            model.objects.filter(id=job_id, status__in=active_statuses).update(worker_claimed_at=now)
+            if worker_id:
+                SecureWiseWorkerRegistration.objects.filter(worker_id=worker_id, active_job_id=job_id).update(
+                    last_seen_at=now,
+                    active_job_started_at=now,
+                )
+        except DatabaseError:
+            close_old_connections()

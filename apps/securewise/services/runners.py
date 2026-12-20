@@ -6,7 +6,7 @@ import os
 import platform
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 
@@ -19,6 +19,7 @@ from apps.securewise.services.public_website import is_public_check
 from apps.securewise.services.worker_profile import (
     EXPERIMENTAL_LOW_RESOURCE_CAPABILITY,
     autopentest_api_worker_configured,
+    browser_worker_configured,
     experimental_low_resource_allowed,
     is_autopentest_api_worker,
     is_lightweight_worker,
@@ -63,6 +64,9 @@ class RunnerCapabilities:
     host_egress_proof_fresh: bool = False
     cpu_count: int = 0
     resource_tier: str = ""
+    runtime_images: dict[str, bool] = field(default_factory=dict)
+    runtime_configuration: dict[str, bool] = field(default_factory=dict)
+    worker_revision: str = "unknown"
 
     def as_dict(self) -> dict:
         return {
@@ -77,6 +81,9 @@ class RunnerCapabilities:
             "host_egress_proof_fresh": self.host_egress_proof_fresh,
             "cpu_count": self.cpu_count,
             "resource_tier": self.resource_tier,
+            "runtime_images": self.runtime_images,
+            "runtime_configuration": self.runtime_configuration,
+            "worker_revision": self.worker_revision,
         }
 
 
@@ -191,6 +198,25 @@ def _tool_version(executable: str, arguments: tuple[str, ...]) -> str:
     return output.splitlines()[0][:120] if result.returncode == 0 and output else ""
 
 
+def _worker_revision() -> str:
+    configured = os.environ.get("SECUREWISE_WORKER_REVISION", "").strip()
+    if len(configured) == 40 and all(character in "0123456789abcdefABCDEF" for character in configured):
+        return configured.lower()
+    repository_root = Path(__file__).resolve().parents[3]
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repository_root), "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    revision = result.stdout.strip().lower()
+    return revision if result.returncode == 0 and len(revision) == 40 else "unknown"
+
+
 def discover_runner_capabilities(*, runner_type: str = "linux_worker") -> RunnerCapabilities:
     """Inspect installed tools and host properties without assuming a cloud provider."""
     lightweight = is_lightweight_worker()
@@ -217,7 +243,15 @@ def discover_runner_capabilities(*, runner_type: str = "linux_worker") -> Runner
         if version:
             versions[name] = version
     docker_available = False if lightweight or website_passive else is_docker_available()[0]
-    rootless_docker = bool(autopentest_api and docker_available and is_docker_rootless())
+    rootless_docker = bool(docker_available and is_docker_rootless())
+    runtime_images = {
+        "api_request_runner": bool(docker_available and is_docker_image_available(API_REQUEST_RUNNER_IMAGE)),
+        "playwright": bool(docker_available and is_docker_image_available(PLAYWRIGHT_RUNNER_IMAGE)),
+    }
+    runtime_configuration = {
+        "authenticated_api": autopentest_api_worker_configured(),
+        "browser": browser_worker_configured(),
+    }
     available_memory_bytes = _available_worker_memory_bytes()
     cpu_count = _available_worker_cpu_count()
     architecture = platform.machine().lower()
@@ -242,8 +276,8 @@ def discover_runner_capabilities(*, runner_type: str = "linux_worker") -> Runner
             capabilities.append("docker_daemon")
             # Hard prerequisites: never relaxed by the experimental mode.
             hard_ready = (
-                autopentest_api_worker_configured()
-                and is_docker_image_available(API_REQUEST_RUNNER_IMAGE)
+                runtime_configuration["authenticated_api"]
+                and runtime_images["api_request_runner"]
                 and architecture in {"amd64", "arm64"}
             )
             sized = (
@@ -260,11 +294,11 @@ def discover_runner_capabilities(*, runner_type: str = "linux_worker") -> Runner
                 resource_tier = "insufficient"
     else:
         capabilities = list(WORKER_CAPABILITIES)
-        if not docker_available or not is_docker_image_available(API_REQUEST_RUNNER_IMAGE):
-            capabilities.remove("autopentest_authenticated_api")
+        if rootless_docker and runtime_configuration["authenticated_api"] and runtime_images["api_request_runner"]:
+            capabilities.append("autopentest_authenticated_api")
     if docker_available and not autopentest_api:
         capabilities.append("docker_daemon")
-        if is_docker_image_available(PLAYWRIGHT_RUNNER_IMAGE):
+        if rootless_docker and runtime_configuration["browser"] and runtime_images["playwright"]:
             capabilities.append("playwright")
         capabilities.append("zap_baseline_docker")
     if not restricted_profile and shutil.which("zap-baseline.py"):
@@ -280,9 +314,12 @@ def discover_runner_capabilities(*, runner_type: str = "linux_worker") -> Runner
         docker_available=docker_available,
         scanner_availability=scanner_availability,
         isolation_capabilities=("docker_rootless",) if rootless_docker else (),
-        host_egress_proof_fresh=False if restricted_profile else url_egress_enforced(),
+        host_egress_proof_fresh=False if lightweight or autopentest_api else url_egress_enforced(),
         cpu_count=cpu_count,
         resource_tier=resource_tier,
+        runtime_images=runtime_images,
+        runtime_configuration=runtime_configuration,
+        worker_revision=_worker_revision(),
     )
 
 
@@ -391,6 +428,9 @@ def runner_fleet_summary(*, now=None) -> list[dict]:
                 "capabilities": set(),
                 "scanner_versions": {},
                 "scanner_availability": {},
+                "runtime_images": {},
+                "runtime_configuration": {},
+                "worker_revisions": set(),
             },
         )
         row["online"] += 1
@@ -400,6 +440,13 @@ def runner_fleet_summary(*, now=None) -> list[dict]:
             row["scanner_versions"].setdefault(name, set()).add(version)
         for name, status in (metrics.get("scanner_availability", {}) or {}).items():
             row["scanner_availability"].setdefault(name, set()).add(status)
+        for name, available in (metrics.get("runtime_images", {}) or {}).items():
+            row["runtime_images"].setdefault(name, set()).add(bool(available))
+        for name, configured in (metrics.get("runtime_configuration", {}) or {}).items():
+            row["runtime_configuration"].setdefault(name, set()).add(bool(configured))
+        revision = metrics.get("worker_revision")
+        if isinstance(revision, str) and revision:
+            row["worker_revisions"].add(revision)
     return [
         {
             **row,
@@ -408,6 +455,11 @@ def runner_fleet_summary(*, now=None) -> list[dict]:
             "scanner_availability": {
                 name: sorted(statuses) for name, statuses in sorted(row["scanner_availability"].items())
             },
+            "runtime_images": {name: sorted(statuses) for name, statuses in sorted(row["runtime_images"].items())},
+            "runtime_configuration": {
+                name: sorted(statuses) for name, statuses in sorted(row["runtime_configuration"].items())
+            },
+            "worker_revisions": sorted(row["worker_revisions"]),
         }
         for _, row in sorted(summary.items())
     ]
