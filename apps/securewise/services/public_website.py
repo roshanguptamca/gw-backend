@@ -181,7 +181,10 @@ def inspect_origin(url, *, worker_id):
 def execute_public_check(scan, worker_id):
     """Persist metadata only; never generate or auto-resolve security findings."""
     from apps.securewise.models import (
-        SecureWiseAuditLog, SecureWiseMembership, SecureWiseScan, SecureWiseWorkerRegistration,
+        SecureWiseAuditLog,
+        SecureWiseMembership,
+        SecureWiseScan,
+        SecureWiseWorkerRegistration,
     )
     from apps.securewise.permissions import WRITE_ROLES
 
@@ -202,15 +205,15 @@ def execute_public_check(scan, worker_id):
     result = {}
     error = ""
     try:
-        membership_allowed = bool(scan.triggered_by_id) and SecureWiseMembership.objects.filter(
-            organization_id=scan.organization_id,
-            user_id=scan.triggered_by_id,
-            role__in=WRITE_ROLES,
-        ).exists()
-        if (
-            not membership_allowed
-            or scan.project.organization_id != scan.organization_id
-        ):
+        membership_allowed = (
+            bool(scan.triggered_by_id)
+            and SecureWiseMembership.objects.filter(
+                organization_id=scan.organization_id,
+                user_id=scan.triggered_by_id,
+                role__in=WRITE_ROLES,
+            ).exists()
+        )
+        if not membership_allowed or scan.project.organization_id != scan.organization_id:
             raise URLSecurityError("Project access is no longer authorized.")
         result = inspect_origin(scan.target_url, worker_id=worker_id)
     except (URLSecurityError, OSError, http.client.HTTPException, ValueError):
