@@ -260,6 +260,8 @@ def discover_runner_capabilities(*, runner_type: str = "linux_worker") -> Runner
                 resource_tier = "insufficient"
     else:
         capabilities = list(WORKER_CAPABILITIES)
+        if not docker_available or not is_docker_image_available(API_REQUEST_RUNNER_IMAGE):
+            capabilities.remove("autopentest_authenticated_api")
     if docker_available and not autopentest_api:
         capabilities.append("docker_daemon")
         if is_docker_image_available(PLAYWRIGHT_RUNNER_IMAGE):

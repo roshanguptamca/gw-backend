@@ -225,6 +225,31 @@ def test_runner_capability_discovery_normalizes_supported_architectures(monkeypa
     assert "playwright" not in capabilities.capabilities
 
 
+@pytest.mark.parametrize(
+    ("docker_available", "api_image_available", "expected"),
+    [(False, False, False), (True, False, False), (True, True, True)],
+)
+def test_authenticated_api_capability_requires_docker_and_request_image(
+    monkeypatch, docker_available, api_image_available, expected
+):
+    from apps.securewise.runtime import docker_runner
+    from apps.securewise.services import runners
+
+    monkeypatch.delenv("SECUREWISE_WORKER_PROFILE", raising=False)
+    monkeypatch.setattr(runners, "_tool_version", lambda executable, arguments: "")
+    monkeypatch.setattr(docker_runner, "is_docker_available", lambda: (docker_available, ""))
+    monkeypatch.setattr(
+        docker_runner,
+        "is_docker_image_available",
+        lambda image: image == docker_runner.API_REQUEST_RUNNER_IMAGE and api_image_available,
+    )
+
+    capabilities = discover_runner_capabilities()
+
+    assert ("autopentest_authenticated_api" in capabilities.capabilities) is expected
+    assert "autopentest_openapi_contract" in capabilities.capabilities
+
+
 def test_worker_selection_ignores_cloud_provider_label(queued_scan):
     for worker_id, provider in (("a-oracle", "oracle"), ("b-aws", "aws")):
         SecureWiseWorkerRegistration.objects.create(
