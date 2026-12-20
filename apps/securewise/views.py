@@ -1465,6 +1465,7 @@ class ScanViewSet(viewsets.ModelViewSet):
             encryption_key_compatibility = "not_reported"
         else:
             encryption_key_compatibility = "mismatch"
+        from apps.securewise.services.public_website import public_https_readiness
         from apps.securewise.services.runners import runner_fleet_summary
         from apps.securewise.services.worker_profile import experimental_low_resource_allowed
 
@@ -1481,6 +1482,7 @@ class ScanViewSet(viewsets.ModelViewSet):
                 "capabilities": sorted(capabilities),
                 "worker_profile": metrics.get("worker_profile", "") if worker_available else "",
                 "website_readiness": website_readiness,
+                "public_https_readiness": public_https_readiness(active_workers),
                 "autopentest_readiness": {
                     "worker_available": worker_available,
                     "worker_supports_passive": "autopentest_openapi_contract" in capabilities,
