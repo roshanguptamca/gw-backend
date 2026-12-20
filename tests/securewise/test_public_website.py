@@ -19,13 +19,23 @@ from apps.securewise.services.url_security import URLSecurityError
 pytestmark = pytest.mark.django_db
 
 
-@pytest.mark.parametrize("value", [
-    "http://example.com/", "https://example.com:8443/", "https://example.com/a",
-    "https://example.com/?token=x", "https://example.com/#fragment",
-    "https://user:pass@example.com/", "https://127.0.0.1/",
-    "https://[::1]/", "https://metadata.google.internal/", "https://localhost/",
-    "https://example.com/%2f", "https://example.com/\n",
-])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://example.com/",
+        "https://example.com:8443/",
+        "https://example.com/a",
+        "https://example.com/?token=x",
+        "https://example.com/#fragment",
+        "https://user:pass@example.com/",
+        "https://127.0.0.1/",
+        "https://[::1]/",
+        "https://metadata.google.internal/",
+        "https://localhost/",
+        "https://example.com/%2f",
+        "https://example.com/\n",
+    ],
+)
 def test_rejects_non_origin_or_credential_bearing_inputs(value):
     with pytest.raises(URLSecurityError):
         public_website.canonical_url(value)
@@ -61,9 +71,14 @@ def test_capability_is_opt_in(monkeypatch, registration):
 
 def _check(project, **extra):
     return SecureWiseScan.objects.create(
-        project=project, organization=project.organization, triggered_by=project.created_by,
-        scan_type="dast", target_url="https://example.com/", status="queued",
-        scanner_metadata={public_website.MARKER: True}, **extra,
+        project=project,
+        organization=project.organization,
+        triggered_by=project.created_by,
+        scan_type="dast",
+        target_url="https://example.com/",
+        status="queued",
+        scanner_metadata={public_website.MARKER: True},
+        **extra,
     )
 
 
