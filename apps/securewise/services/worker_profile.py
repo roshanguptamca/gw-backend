@@ -31,7 +31,11 @@ def is_website_passive_worker() -> bool:
 
 
 def website_passive_scan_allowed(scan) -> bool:
-    """Only authorized, URL-based passive DAST scans; never repository, image, spec or runtime work."""
+    """Only authorized passive scans or explicitly enabled public metadata checks."""
+    from .public_website import enabled, is_public_check, valid_public_check
+
+    if is_public_check(scan):
+        return enabled() and valid_public_check(scan)
     return (
         scan.scan_type == "dast"
         and bool(scan.target_url)
