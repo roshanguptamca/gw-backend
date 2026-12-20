@@ -76,18 +76,42 @@ def valid_public_check(scan):
         return False
 
 
-def public_worker_available():
-    from apps.securewise.models import SecureWiseWorkerRegistration
+def public_worker_available(registrations=None):
+    """Check all fresh workers, not just the registration with the newest heartbeat."""
+    if registrations is None:
+        from apps.securewise.models import SecureWiseWorkerRegistration
 
-    registrations = SecureWiseWorkerRegistration.objects.filter(
-        status="online", last_seen_at__gte=timezone.now() - timedelta(seconds=45)
-    )
+        registrations = SecureWiseWorkerRegistration.objects.filter(
+            status="online", last_seen_at__gte=timezone.now() - timedelta(seconds=45)
+        )
     return any(
         {"dast", "url_egress_restricted", CAPABILITY} <= set(item.capabilities or [])
         and (item.metrics or {}).get("worker_profile") == "website_passive"
         for item in registrations
         if isinstance(item.metrics, dict)
     )
+
+
+def public_https_readiness(active_workers=None):
+    """Explain the submission gate without exposing worker identities or database details."""
+    feature_enabled = enabled()
+    worker_ready = public_worker_available(active_workers)
+    blockers = []
+    if not feature_enabled:
+        blockers.append({"code": "feature_disabled", "message": "Public HTTPS checks are disabled on the API."})
+    if not worker_ready:
+        blockers.append(
+            {
+                "code": "no_public_https_worker",
+                "message": "No fresh dedicated website worker advertises protected public HTTPS checks.",
+            }
+        )
+    return {
+        "feature_enabled": feature_enabled,
+        "worker_ready": worker_ready,
+        "ready": not blockers,
+        "blockers": blockers,
+    }
 
 
 def inspect_origin(url, *, worker_id):
