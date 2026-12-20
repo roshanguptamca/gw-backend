@@ -5,7 +5,7 @@ SecureWise — report generation service.
 from __future__ import annotations
 
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from django.utils import timezone
 
@@ -245,3 +245,90 @@ def generate_report(scan, report_type: str = "") -> dict:
     if builder is None:
         return generate_json_report(scan)
     return builder(scan)
+
+
+def build_autopentest_session_report(session) -> dict:
+    """Build a credential-free summary of runtime cases and linked scan findings."""
+    from apps.securewise.models import SecureWiseFinding
+
+    outcome_counts = Counter(session.test_cases.values_list("status", flat=True))
+    summary = {
+        "test_case_count": sum(outcome_counts.values()),
+        "test_case_outcomes": dict(sorted(outcome_counts.items())),
+    }
+
+    if not session.unified_scan_id:
+        return {
+            "available": False,
+            "reason": "This session did not produce a unified scan.",
+            "summary": summary,
+            "findings": [],
+            "engines": [],
+        }
+
+    scan = session.unified_scan
+    if scan.organization_id != session.organization_id or scan.project_id != session.project_id:
+        logger.error(
+            "AutoPentest session %s has a unified scan outside its project scope (%s).",
+            session.id,
+            scan.id,
+        )
+        return {
+            "available": False,
+            "reason": "The linked scan does not match this session's organization and project.",
+            "summary": summary,
+            "findings": [],
+            "engines": [],
+        }
+
+    findings = list(
+        SecureWiseFinding.objects.filter(
+            SecureWiseFinding.for_scan_q(scan.id),
+            organization_id=session.organization_id,
+            project_id=session.project_id,
+        ).order_by("severity", "title", "id")
+    )
+    severity_counts = Counter(finding.severity for finding in findings)
+    finding_status_counts = Counter(finding.status for finding in findings)
+
+    return {
+        "available": True,
+        "scan": {
+            "id": str(scan.id),
+            "status": scan.status,
+            "scan_type": scan.scan_type,
+            "started_at": scan.started_at.isoformat() if scan.started_at else None,
+            "completed_at": scan.completed_at.isoformat() if scan.completed_at else None,
+            "quality_gate_passed": scan.quality_gate_passed,
+        },
+        "summary": {
+            **summary,
+            "finding_count": len(findings),
+            "finding_severities": dict(sorted(severity_counts.items())),
+            "finding_statuses": dict(sorted(finding_status_counts.items())),
+        },
+        "engines": list(
+            scan.engine_results.order_by("engine").values(
+                "engine",
+                "status",
+                "findings_count",
+                "duration_seconds",
+            )
+        ),
+        "findings": [
+            {
+                "id": str(finding.id),
+                "title": finding.title,
+                "severity": finding.severity,
+                "confidence": finding.confidence,
+                "status": finding.status,
+                "cwe_id": finding.cwe_id,
+                "owasp_category": finding.owasp_category,
+                "endpoint": finding.endpoint,
+                "file_path": finding.file_path,
+                "line_number": finding.line_number,
+                "recommendation": finding.recommendation,
+            }
+            for finding in findings
+        ],
+    }
