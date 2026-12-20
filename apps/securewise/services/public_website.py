@@ -1,4 +1,5 @@
 """Opt-in public HTTPS metadata checks; intentionally not penetration tests."""
+
 from __future__ import annotations
 
 import http.client
@@ -91,8 +92,9 @@ def public_worker_available():
 
 def inspect_origin(url, *, worker_id):
     """One HEAD request; no body, credential, cookie, redirect, payload or retry."""
-    from .worker_profile import is_website_passive_worker
     from apps.securewise.models import SecureWiseWorkerRegistration
+
+    from .worker_profile import is_website_passive_worker
 
     if not worker_id or not enabled() or not is_website_passive_worker() or not worker_has_url_egress(worker_id):
         raise URLSecurityError("Protected public-check worker is unavailable.")
@@ -123,6 +125,7 @@ def inspect_origin(url, *, worker_id):
                 raise
 
     connection = PinnedConnection(host, 443, timeout=5, context=context)
+
     # Enforce a wall-clock deadline on headers even if the server drip-feeds them.
     def abort():
         sock = connection.sock
