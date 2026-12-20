@@ -7,12 +7,7 @@ from django.urls import reverse
 import pytest
 from rest_framework.test import APIClient
 
-from apps.securewise.models import (
-    SecureWiseMembership,
-    SecureWiseOrganization,
-    SecureWiseProject,
-    SecureWiseScan,
-)
+from apps.securewise.models import SecureWiseMembership, SecureWiseOrganization, SecureWiseProject, SecureWiseScan
 from apps.securewise.services import public_website, runners, worker
 from apps.securewise.services.url_security import URLSecurityError
 
