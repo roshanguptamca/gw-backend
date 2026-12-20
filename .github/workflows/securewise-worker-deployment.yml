@@ -1,0 +1,41 @@
+name: SecureWise worker deployment
+on:
+  workflow_run:
+    workflows: ["Backend CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: securewise-aws-production
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::825834484046:role/SecureWiseGitHubDeployment
+          aws-region: eu-central-1
+          allowed-account-ids: '825834484046'
+          role-duration-seconds: 3600
+      - name: Deploy and verify workers
+        shell: bash
+        run: |
+          set -euo pipefail
+          command_id=$(aws ssm send-command --document-name SecureWiseDeployWorkers --instance-ids i-08db39cd134b06ecf --timeout-seconds 1800 --query Command.CommandId --output text)
+          echo "SSM command: $command_id"
+          for attempt in $(seq 1 190); do
+            status=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id i-08db39cd134b06ecf --query Status --output text 2>/dev/null || echo Pending)
+            case "$status" in
+              Success) echo "Worker deployment succeeded"; exit 0 ;;
+              Pending|InProgress|Delayed|Cancelling) sleep 10 ;;
+              *) echo "::error::Worker deployment ended with $status"; exit 1 ;;
+            esac
+          done
+          echo "::error::Timed out waiting for deployment"
+          exit 1
