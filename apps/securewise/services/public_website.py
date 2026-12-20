@@ -180,8 +180,13 @@ def inspect_origin(url, *, worker_id):
 
 def execute_public_check(scan, worker_id):
     """Persist metadata only; never generate or auto-resolve security findings."""
-    from apps.securewise.models import SecureWiseAuditLog, SecureWiseScan, SecureWiseWorkerRegistration
-    from apps.securewise.permissions import WRITE_ROLES, _membership
+    from apps.securewise.models import (
+        SecureWiseAuditLog,
+        SecureWiseMembership,
+        SecureWiseScan,
+        SecureWiseWorkerRegistration,
+    )
+    from apps.securewise.permissions import WRITE_ROLES
 
     started = timezone.now()
     # Do not execute unclaimed, cancelled, replayed or malformed records.
@@ -200,12 +205,15 @@ def execute_public_check(scan, worker_id):
     result = {}
     error = ""
     try:
-        membership = _membership(scan.triggered_by, scan.organization) if scan.triggered_by_id else None
-        if (
-            membership is None
-            or membership.role not in WRITE_ROLES
-            or scan.project.organization_id != scan.organization_id
-        ):
+        membership_allowed = (
+            bool(scan.triggered_by_id)
+            and SecureWiseMembership.objects.filter(
+                organization_id=scan.organization_id,
+                user_id=scan.triggered_by_id,
+                role__in=WRITE_ROLES,
+            ).exists()
+        )
+        if not membership_allowed or scan.project.organization_id != scan.organization_id:
             raise URLSecurityError("Project access is no longer authorized.")
         result = inspect_origin(scan.target_url, worker_id=worker_id)
     except (URLSecurityError, OSError, http.client.HTTPException, ValueError):
@@ -233,8 +241,8 @@ def execute_public_check(scan, worker_id):
         updated_at=completed,
     ):
         SecureWiseAuditLog.objects.create(
-            organization=scan.organization,
-            user=scan.triggered_by,
+            organization_id=scan.organization_id,
+            user_id=scan.triggered_by_id,
             event="scan_failed" if error else "scan_completed",
             target_type="SecureWiseScan",
             target_id=str(scan.id),
