@@ -13,6 +13,9 @@ from pathlib import Path
 from django.utils import timezone
 
 from apps.securewise.models import SecureWiseScan, SecureWiseWorkerRegistration
+from apps.securewise.services.public_website import CAPABILITY as PUBLIC_HTTPS_CAPABILITY
+from apps.securewise.services.public_website import enabled as public_https_enabled
+from apps.securewise.services.public_website import is_public_check
 from apps.securewise.services.worker_profile import (
     EXPERIMENTAL_LOW_RESOURCE_CAPABILITY,
     autopentest_api_worker_configured,
@@ -231,6 +234,8 @@ def discover_runner_capabilities(*, runner_type: str = "linux_worker") -> Runner
         from apps.securewise.services.url_security import url_egress_enforced as _egress_proven
 
         capabilities = ["dast", "url_egress_restricted"] if _egress_proven() else []
+        if capabilities and public_https_enabled():
+            capabilities.append(PUBLIC_HTTPS_CAPABILITY)
     elif autopentest_api:
         capabilities = []
         if rootless_docker:
@@ -280,6 +285,8 @@ def discover_runner_capabilities(*, runner_type: str = "linux_worker") -> Runner
 
 
 def required_capabilities(scan: SecureWiseScan) -> set[str]:
+    if is_public_check(scan):
+        return {"dast", "url_egress_restricted", PUBLIC_HTTPS_CAPABILITY}
     scan_type = scan.scan_type
     required = {ENGINE_CAPABILITIES[scan_type]} if scan_type in ENGINE_CAPABILITIES else set()
     if scan_type == "full":
@@ -315,6 +322,8 @@ def worker_supports_scan(
     if registration.active_job_id:
         return False, "Runner already has an active job."
     metrics = registration.metrics if isinstance(registration.metrics, dict) else {}
+    if is_public_check(scan) and metrics.get("worker_profile") != "website_passive":
+        return False, "Public metadata checks require a dedicated website worker."
     if metrics.get("worker_profile") == "lightweight" and not lightweight_scan_allowed(scan):
         return (
             False,
