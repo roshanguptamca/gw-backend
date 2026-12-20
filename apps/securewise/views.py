@@ -2026,7 +2026,10 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["get"])
     def report(self, request, pk=None):
         session = self.get_object()
+        from .services.report import build_autopentest_session_report
+
         cases = list(session.test_cases.all())
+        session_data = PentestSessionSerializer(session, context={"request": request}).data
         proposal_counts = {
             outcome: session.proposals.filter(approval_status=outcome).count()
             for outcome in ("pending", "approved", "rejected", "unsupported", "executed")
@@ -2041,12 +2044,12 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
         )
         return Response(
             {
-                "session": PentestSessionSerializer(session, context={"request": request}).data,
+                "session": session_data,
                 "summary": {
                     "test_cases": len(cases),
                     "outcomes": counts,
                     "proposals": proposal_counts,
-                    "coverage": PentestSessionSerializer(session, context={"request": request}).data["coverage"],
+                    "coverage": session_data["coverage"],
                     "status": session.status,
                     "unified_findings_scan": str(session.unified_scan_id) if session.unified_scan_id else None,
                     "limitations": (
@@ -2071,6 +2074,7 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
                         )
                     ),
                 },
+                "consolidated_results": build_autopentest_session_report(session),
             }
         )
 
