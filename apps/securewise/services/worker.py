@@ -21,6 +21,7 @@ from apps.securewise.models import (
     SecureWiseWorkerRegistration,
     securewise_encryption_key_fingerprint,
 )
+from apps.securewise.services.public_website import enabled as public_https_enabled
 from apps.securewise.services.worker_profile import (
     EXPERIMENTAL_LOW_RESOURCE_CAPABILITY,
     LIGHTWEIGHT_CAPABILITIES,
@@ -320,10 +321,27 @@ def claim_next_job(worker_id: str = "") -> tuple[str, str] | None:
         )
         if job_type == "scan" and not _worker_can_run_url_scan(worker_id):
             eligible = eligible.filter(target_url="")
+        if job_type == "scan":
+            public = Q(scanner_metadata__has_key="public_https_metadata") & Q(
+                scanner_metadata__public_https_metadata=True
+            )
+            if not (is_website_passive_worker() and public_https_enabled()):
+                eligible = eligible.exclude(public)
+            else:
+                # A stale public check may have already sent its one request. Never replay it.
+                model.objects.filter(
+                    public, status__in=_SCAN_ACTIVE_STATUSES, worker_claimed_at__lt=stale_before
+                ).update(
+                    status="failed",
+                    completed_at=now,
+                    worker_claimed_at=None,
+                    error_message="Public check worker stopped responding; not retried automatically.",
+                )
+                eligible = eligible.exclude(public & ~Q(status="queued"))
         if is_website_passive_worker() and job_type == "scan":
             eligible = eligible.filter(
+                Q(testing_authorization__isnull=False) | public,
                 scan_type="dast",
-                testing_authorization__isnull=False,
                 repository__isnull=True,
                 docker_image="",
                 api_spec_url="",

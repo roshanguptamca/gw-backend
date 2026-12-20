@@ -43,6 +43,11 @@ class ScannerRunner:
 
         if scan.status == "cancelled":
             return
+        from .public_website import execute_public_check, is_public_check
+
+        if is_public_check(scan):
+            execute_public_check(scan, worker_id)
+            return
         scan._securewise_worker_id = worker_id
         claimed_at = scan.worker_claimed_at
         scan.engine_results.all().delete()

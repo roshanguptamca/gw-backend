@@ -1344,6 +1344,10 @@ class ScanViewSet(viewsets.ModelViewSet):
             raise PermissionDenied("You do not have permission to manage scans.")
 
     def _url_authorization_block(self, scan):
+        from .services.public_website import is_public_check
+
+        if is_public_check(scan):
+            return "Public checks are single-use; submit a new check subject to quotas."
         if not scan.target_url:
             return ""
         if scan.testing_authorization_id is None:
@@ -1564,6 +1568,73 @@ class ScanViewSet(viewsets.ModelViewSet):
         self.perform_create(serializer)
         headers = self.get_success_headers(serializer.data)
         return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
+
+    @action(detail=False, methods=["post"], url_path="public-https-check")
+    @transaction.atomic
+    def public_https_check(self, request):
+        """Queue a bounded, credential-free public metadata check, not an assessment."""
+        from django.db import connection
+
+        from rest_framework.exceptions import PermissionDenied
+
+        from .services import public_website
+
+        if not public_website.enabled() or not public_website.public_worker_available():
+            return Response({"detail": "Protected public HTTPS checks are unavailable."}, status=503)
+        if not hasattr(request.data, "keys") or set(request.data.keys()) != {"project", "url"}:
+            return Response({"detail": "Only project and public HTTPS origin are accepted."}, status=400)
+        try:
+            project_id = UUID(str(request.data["project"]))
+            url = public_website.canonical_url(request.data["url"])
+        except (ValueError, TypeError):
+            return Response({"detail": "Select a project and enter a public HTTPS origin."}, status=400)
+        project = SecureWiseProject.objects.filter(
+            id=project_id, organization_id__in=_get_user_org_ids(request.user)
+        ).first()
+        if project is None:
+            return Response({"detail": "Project not found."}, status=404)
+        membership = _membership(request.user, project.organization)
+        if membership is None or membership.role not in WRITE_ROLES:
+            raise PermissionDenied("You do not have permission to create scans.")
+        # One global transaction lock serializes quotas across API replicas and tenants.
+        # Fail closed on databases that cannot provide the lock.
+        if connection.vendor != "postgresql":
+            return Response({"detail": "Public check quota protection is unavailable."}, status=503)
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [584302352])
+        now = timezone.now()
+        checks = SecureWiseScan.objects.filter(scanner_metadata__public_https_metadata=True)
+        recent = checks.filter(created_at__gte=now - timedelta(hours=1))
+        if (
+            recent.count() >= 20
+            or recent.filter(organization=project.organization).count() >= 3
+            or recent.filter(triggered_by=request.user).count() >= 3
+            or checks.filter(target_url=url, created_at__gte=now - timedelta(minutes=5)).exists()
+            or checks.filter(status__in=("queued", *_SCAN_ACTIVE_STATUSES)).count() >= 10
+        ):
+            return Response({"detail": "Public check quota reached. Try again later."}, status=429)
+        scan = SecureWiseScan.objects.create(
+            organization=project.organization,
+            project=project,
+            triggered_by=request.user,
+            scan_type="dast",
+            target_url=url,
+            status="queued",
+            scanner_metadata={
+                public_website.MARKER: True,
+                "execution_mode": public_website.MARKER,
+                "active_tests": False,
+            },
+        )
+        SecureWiseAuditLog.objects.create(
+            organization=project.organization,
+            user=request.user,
+            event="scan_started",
+            target_type="SecureWiseScan",
+            target_id=str(scan.id),
+            detail={"mode": public_website.MARKER, "status": "queued"},
+        )
+        return Response({"id": str(scan.id), "status": scan.status, "target_url": url}, status=201)
 
     @action(detail=True, methods=["post"])
     @transaction.atomic
@@ -2326,6 +2397,12 @@ class ReportViewSet(viewsets.ModelViewSet):
             raise PermissionDenied("You are not a member of this organization.")
 
         scan = serializer.validated_data.get("scan")
+        from .services.public_website import is_public_check
+
+        if scan and is_public_check(scan):
+            from rest_framework.exceptions import ValidationError
+
+            raise ValidationError({"scan": "Public metadata checks cannot generate penetration-test reports."})
         report = serializer.save(generated_by=self.request.user, status="generating")
         report_type = self.request.data.get("report_type", "")
 

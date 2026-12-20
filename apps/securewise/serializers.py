@@ -587,7 +587,15 @@ class SecureWiseScanSerializer(serializers.ModelSerializer):
         return counts
 
     def get_can_retry(self, obj):
-        return obj.status in ("failed", "cancelled", "completed_with_warnings", "completed", "completed_partial")
+        from .services.public_website import is_public_check
+
+        return not is_public_check(obj) and obj.status in (
+            "failed",
+            "cancelled",
+            "completed_with_warnings",
+            "completed",
+            "completed_partial",
+        )
 
     def get_error_message(self, obj):
         return redact_secrets(tail_lines(obj.error_message or "", max_lines=80))[:4000]
