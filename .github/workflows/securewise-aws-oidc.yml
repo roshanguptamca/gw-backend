@@ -1,0 +1,26 @@
+name: SecureWise AWS authentication
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: securewise-aws-production
+  cancel-in-progress: false
+jobs:
+  authenticate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Authenticate to AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::825834484046:role/SecureWiseGitHubDeployment
+          aws-region: eu-west-1
+          allowed-account-ids: '825834484046'
+          role-duration-seconds: 900
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
