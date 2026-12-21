@@ -81,7 +81,7 @@ from .services.github_actions import GitHubActionError, create_github_issue, cre
 from .services.report import generate_report
 from .services.report_render import render_report_html, render_report_pdf
 from .services.repository import (
-    check_private_access,
+    check_integration_access,
     check_public_access,
     detect_provider,
     normalize_url,
@@ -1077,9 +1077,7 @@ class RepositoryViewSet(viewsets.ModelViewSet):
                 except SecureWiseGitIntegration.DoesNotExist:
                     return Response({"accessible": False, "message": "Integration not found."}, status=404)
             if integration:
-                token = integration.get_token()
-                accessible, msg = check_private_access(url, token)
-                del token
+                accessible, msg = check_integration_access(url, integration)
             else:
                 accessible, msg = False, "No integration provided for private repository."
 
@@ -1099,9 +1097,7 @@ class RepositoryViewSet(viewsets.ModelViewSet):
         elif repo.access_mode == "public":
             accessible, msg = check_public_access(repo.repository_url)
         elif repo.integration:
-            token = repo.integration.get_token()
-            accessible, msg = check_private_access(repo.repository_url, token)
-            del token
+            accessible, msg = check_integration_access(repo.repository_url, repo.integration)
         else:
             accessible, msg = False, "No integration configured for this private repository."
 
