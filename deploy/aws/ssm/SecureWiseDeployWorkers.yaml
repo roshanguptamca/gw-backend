@@ -1,0 +1,132 @@
+schemaVersion: "2.2"
+description: "Deploy SecureWise workers from trusted main branch with local rollback and health verification"
+parameters:
+  ExpectedRevision:
+    type: String
+    description: "Full Git commit SHA from the successful main-branch workflow run"
+    allowedPattern: "^[0-9a-f]{40}$"
+    minChars: 40
+    maxChars: 40
+mainSteps:
+  - action: "aws:runShellScript"
+    name: "deploy"
+    inputs:
+      timeoutSeconds: "3300"
+      runCommand:
+        - |
+          /bin/bash -s <<'SECUREWISE_DEPLOY_BASH'
+          set -Eeuo pipefail
+          expected_revision="{{ ExpectedRevision }}"
+          if [[ ! "$expected_revision" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ExpectedRevision must be a full lowercase Git commit SHA." >&2
+            exit 1
+          fi
+
+          exec 9>/run/lock/securewise-deploy.lock
+          flock -n 9
+          cd /opt/securewise/gw-backend
+          test -z "$(git status --porcelain)"
+          git fetch --no-tags https://github.com/roshanguptamca/gw-backend.git refs/heads/main
+          revision=$(git rev-parse FETCH_HEAD)
+          if [[ "$revision" != "$expected_revision" ]]; then
+            echo "Fetched main revision differs from the workflow revision; refusing deployment." >&2
+            exit 1
+          fi
+
+          old=$(docker image inspect securewise-worker:local --format '{{.Id}}')
+          old_revision=$(cat /opt/securewise/revision 2>/dev/null || true)
+          work=$(mktemp -d /opt/securewise/build.XXXXXX)
+          cleanup() {
+            git worktree remove --force "$work" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          git worktree add --detach "$work" "$revision"
+          timeout 1200s docker build \
+            --build-arg "SECUREWISE_WORKER_REVISION=$revision" \
+            -f "$work/Dockerfile.securewise-worker" \
+            -t "securewise-worker:$revision" \
+            "$work"
+          docker tag "$old" securewise-worker:rollback
+
+          rollback() {
+            trap - ERR
+            set +e
+            timeout 120s systemctl stop securewise-website-worker securewise-worker
+            docker tag "$old" securewise-worker:local
+            if [[ -n "$old_revision" ]]; then
+              printf '%s\n' "$old_revision" > /opt/securewise/revision
+              printf '%s\n' "$old_revision" > /opt/securewise/rollback-revision
+            else
+              rm -f /opt/securewise/revision
+              rm -f /opt/securewise/rollback-revision
+            fi
+            timeout 120s systemctl start securewise-worker securewise-website-worker
+            systemctl is-active --quiet securewise-worker
+            systemctl is-active --quiet securewise-website-worker
+            exit 1
+          }
+          trap rollback ERR
+
+          timeout 120s systemctl stop securewise-website-worker securewise-worker
+          docker tag "securewise-worker:$revision" securewise-worker:local
+          timeout 120s systemctl start securewise-worker securewise-website-worker
+          sleep 30
+          systemctl is-active --quiet securewise-worker
+          systemctl is-active --quiet securewise-website-worker
+          systemctl is-active --quiet securewise-website-egress.service
+          test "$(docker inspect -f '{{.State.Running}}' securewise-worker)" = "true"
+          test "$(docker inspect -f '{{.State.Running}}' securewise-website-worker)" = "true"
+          test "$(docker inspect -f '{{.Image}}' securewise-worker)" = "$(docker image inspect -f '{{.Id}}' securewise-worker:local)"
+          test "$(docker inspect -f '{{.Image}}' securewise-website-worker)" = "$(docker image inspect -f '{{.Id}}' securewise-worker:local)"
+
+          read_worker_health_report() {
+            local container="$1"
+            local output
+            local report_count
+            if ! output=$(timeout 60s docker exec --user 10001:10001 "$container" \
+              python manage.py securewise_worker --verify-running --expected-revision "$revision" 2>/dev/null); then
+              return 1
+            fi
+            report_count=$(grep -c '^SECUREWISE_WORKER_HEALTH=' <<<"$output" || true)
+            [[ "$report_count" == 1 ]] || return 1
+            grep '^SECUREWISE_WORKER_HEALTH=' <<<"$output"
+          }
+
+          validate_worker_health_reports() {
+            printf '%s\n' "$health_report" "$website_health_report" |
+              timeout 60s docker exec -i --user 10001:10001 securewise-worker \
+                python scripts/validate_securewise_worker_health.py \
+                --expected-revision "$revision" --expected-count 2 >/dev/null
+          }
+
+          health_report=""
+          website_health_report=""
+          health_verified=false
+          health_deadline=$((SECONDS + 1000))
+          while (( SECONDS < health_deadline )); do
+            if health_report=$(read_worker_health_report securewise-worker) &&
+              website_health_report=$(read_worker_health_report securewise-website-worker); then
+              if ! validate_worker_health_reports; then
+                echo "SecureWise worker health report failed contract validation." >&2
+                rollback
+              fi
+              health_verified=true
+              break
+            fi
+            sleep 10
+          done
+          if [[ "$health_verified" != true ]]; then
+            echo "SecureWise worker did not pass post-restart health verification." >&2
+            rollback
+          fi
+
+          if [[ -n "$old_revision" ]]; then
+            printf '%s\n' "$old_revision" > /opt/securewise/rollback-revision
+          else
+            rm -f /opt/securewise/rollback-revision
+          fi
+          printf '%s\n' "$revision" > /opt/securewise/revision
+          trap - ERR
+          printf '%s\n' "$health_report"
+          echo "Deployed and verified $revision"
+          SECUREWISE_DEPLOY_BASH

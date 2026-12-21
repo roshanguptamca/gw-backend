@@ -178,6 +178,44 @@ def test_stale_worker_lease_is_recovered(queued_scan):
     assert claim_next_job("restarted-worker") == ("scan", str(queued_scan.id))
 
 
+def test_stale_running_scan_fails_without_automatic_replay(queued_scan):
+    queued_scan.status = "running_sast"
+    queued_scan.worker_claimed_at = timezone.now() - timedelta(minutes=35)
+    queued_scan.save(update_fields=["status", "worker_claimed_at"])
+    SecureWiseWorkerRegistration.objects.create(
+        worker_id="replacement-worker",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="online",
+        last_seen_at=timezone.now(),
+    )
+
+    assert claim_next_job("replacement-worker") is None
+
+    queued_scan.refresh_from_db()
+    assert queued_scan.status == "failed"
+    assert queued_scan.error_message == "Worker lease expired during execution; manual retry is required."
+
+
+def test_same_worker_does_not_duplicate_a_recently_claimed_job(queued_scan):
+    now = timezone.now()
+    queued_scan.status = "worker_claimed"
+    queued_scan.worker_claimed_at = now
+    queued_scan.save(update_fields=["status", "worker_claimed_at"])
+    SecureWiseWorkerRegistration.objects.create(
+        worker_id="reconnecting-worker",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="online",
+        last_seen_at=now,
+        active_job_id=str(queued_scan.id),
+        active_job_type="scan",
+        active_job_started_at=now,
+    )
+
+    assert claim_next_job("reconnecting-worker") is None
+
+
 def test_fleet_summary_never_exposes_worker_ids_or_hostnames():
     SecureWiseWorkerRegistration.objects.create(
         worker_id="sensitive-hostname.example.internal",
@@ -187,6 +225,9 @@ def test_fleet_summary_never_exposes_worker_ids_or_hostnames():
             "provider": "oracle",
             "architecture": "arm64",
             "scanner_versions": {"semgrep": "1.2.3"},
+            "runtime_images": {"api_request_runner": True, "playwright": False},
+            "runtime_configuration": {"authenticated_api": True, "browser": False},
+            "worker_revision": "a" * 40,
         },
         status="online",
         last_seen_at=timezone.now(),
@@ -198,6 +239,9 @@ def test_fleet_summary_never_exposes_worker_ids_or_hostnames():
     assert summary[0]["runner_type"] == "linux_worker"
     assert summary[0]["architecture"] == "arm64"
     assert summary[0]["scanner_versions"] == {"semgrep": ["1.2.3"]}
+    assert summary[0]["runtime_images"] == {"api_request_runner": [True], "playwright": [False]}
+    assert summary[0]["runtime_configuration"] == {"authenticated_api": [True], "browser": [False]}
+    assert summary[0]["worker_revisions"] == ["a" * 40]
     assert "sensitive-hostname.example.internal" not in str(summary)
 
 
@@ -226,11 +270,17 @@ def test_runner_capability_discovery_normalizes_supported_architectures(monkeypa
 
 
 @pytest.mark.parametrize(
-    ("docker_available", "api_image_available", "expected"),
-    [(False, False, False), (True, False, False), (True, True, True)],
+    ("docker_available", "rootless", "api_image_available", "configured", "expected"),
+    [
+        (False, False, False, True, False),
+        (True, False, True, True, False),
+        (True, True, False, True, False),
+        (True, True, True, False, False),
+        (True, True, True, True, True),
+    ],
 )
 def test_authenticated_api_capability_requires_docker_and_request_image(
-    monkeypatch, docker_available, api_image_available, expected
+    monkeypatch, docker_available, rootless, api_image_available, configured, expected
 ):
     from apps.securewise.runtime import docker_runner
     from apps.securewise.services import runners
@@ -238,6 +288,8 @@ def test_authenticated_api_capability_requires_docker_and_request_image(
     monkeypatch.delenv("SECUREWISE_WORKER_PROFILE", raising=False)
     monkeypatch.setattr(runners, "_tool_version", lambda executable, arguments: "")
     monkeypatch.setattr(docker_runner, "is_docker_available", lambda: (docker_available, ""))
+    monkeypatch.setattr(docker_runner, "is_docker_rootless", lambda: rootless)
+    monkeypatch.setattr(runners, "autopentest_api_worker_configured", lambda: configured)
     monkeypatch.setattr(
         docker_runner,
         "is_docker_image_available",
@@ -248,6 +300,34 @@ def test_authenticated_api_capability_requires_docker_and_request_image(
 
     assert ("autopentest_authenticated_api" in capabilities.capabilities) is expected
     assert "autopentest_openapi_contract" in capabilities.capabilities
+
+
+@pytest.mark.parametrize(
+    ("rootless", "configured", "image_available", "expected"),
+    [(False, True, True, False), (True, False, True, False), (True, True, False, False), (True, True, True, True)],
+)
+def test_playwright_capability_requires_rootless_configured_runtime(
+    monkeypatch, rootless, configured, image_available, expected
+):
+    from apps.securewise.runtime import docker_runner
+    from apps.securewise.services import runners
+
+    monkeypatch.delenv("SECUREWISE_WORKER_PROFILE", raising=False)
+    monkeypatch.setattr(runners, "_tool_version", lambda executable, arguments: "")
+    monkeypatch.setattr(docker_runner, "is_docker_available", lambda: (True, ""))
+    monkeypatch.setattr(docker_runner, "is_docker_rootless", lambda: rootless)
+    monkeypatch.setattr(
+        docker_runner,
+        "is_docker_image_available",
+        lambda image: image == "securewise-playwright:1.57.0" and image_available,
+    )
+    monkeypatch.setattr(runners, "browser_worker_configured", lambda: configured)
+
+    capabilities = discover_runner_capabilities()
+
+    assert ("playwright" in capabilities.capabilities) is expected
+    assert capabilities.runtime_images["playwright"] is image_available
+    assert capabilities.worker_revision == "unknown" or len(capabilities.worker_revision) == 40
 
 
 def test_worker_selection_ignores_cloud_provider_label(queued_scan):

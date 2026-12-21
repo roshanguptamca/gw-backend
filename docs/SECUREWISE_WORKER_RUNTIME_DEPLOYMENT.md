@@ -1,0 +1,243 @@
+# SecureWise API and browser worker runtime
+
+This deployment integration reuses the existing authenticated API request
+runner and pinned Playwright runner. It does not create workers or cloud
+resources. API/browser capabilities remain unavailable until runtime
+configuration, rootless Docker, image presence, and trusted runtime content
+are verified by the worker.
+
+## Protected worker environment
+
+Keep the existing worker database connection, TLS configuration, and
+organization isolation unchanged. Store values in the existing protected
+worker environment file; never add secrets to Git, workflow output, container
+arguments, or assessment evidence.
+
+For the dedicated authenticated API profile, configure:
+
+```text
+SECUREWISE_WORKER_PROFILE=autopentest_api
+SECUREWISE_AUTOPENTEST_REPOSITORY_ID=<approved repository UUID>
+SECUREWISE_RUNTIME_BUILDS_ENABLED=true
+SECUREWISE_TRUSTED_RUNTIME_CONTENT=<repository UUID>=<reviewed tree SHA-256>
+SECUREWISE_ENCRYPTION_KEY=<same effective key configured for the backend>
+DOCKER_HOST=unix:///run/user/<securewise-worker UID>/docker.sock
+SECUREWISE_RUNNER_TYPE=linux_worker
+SECUREWISE_RUNNER_PROVIDER=aws
+SECUREWISE_WORKER_REVISION=<full deployed Git commit SHA>
+```
+
+The repository UUID must match the reviewed digest entry. The existing
+`python:3.11-slim` API request-runner image is pulled only when this profile is
+configured and a reachable rootless Docker daemon is present. The worker does
+not advertise authenticated API capability unless the image is then confirmed
+locally, the worker architecture is supported, resource limits pass, and the
+backend/worker encryption-key fingerprints match.
+
+For a standard worker that is explicitly approved for browser assessments,
+configure:
+
+```text
+SECUREWISE_BROWSER_TESTING_ENABLED=true
+SECUREWISE_RUNTIME_BUILDS_ENABLED=true
+SECUREWISE_TRUSTED_RUNTIME_CONTENT=<approved repository UUID>=<reviewed tree SHA-256>
+DOCKER_HOST=unix:///run/user/<securewise-worker UID>/docker.sock
+SECUREWISE_RUNNER_TYPE=linux_worker
+SECUREWISE_RUNNER_PROVIDER=aws
+SECUREWISE_WORKER_REVISION=<full deployed Git commit SHA>
+```
+
+The Playwright image is built from the existing pinned
+`Dockerfile.securewise-playwright` only when these settings are valid and the
+image is missing. The build context contains only that Dockerfile and
+`apps/securewise/browser/runner.cjs`; local environment files and unrelated
+repository contents are excluded. The build still requires access to the
+Docker base-image registry and npm package source already referenced by that
+Dockerfile. Keep host egress restricted to the approved database, source,
+image/package registries, DNS/NTP, and control-plane endpoints. Do not enable
+the browser flag on shared or rootful Docker hosts.
+
+`SECUREWISE_WORKER_REVISION` must be the full 40-character commit SHA when the
+deployment is an archive without `.git`. A Git checkout may resolve the SHA
+itself. The worker reports `unknown` rather than claiming a revision it cannot
+verify.
+
+## Startup and health verification
+
+The tracked systemd units run runtime-image preparation and a database
+registration/heartbeat probe in `ExecStartPre` before starting the worker.
+The connectivity probe never claims a job and reuses a stable offline
+registration for the host/profile. The worker exits with a
+non-zero status if an explicitly configured runtime cannot be prepared; the
+existing systemd `Restart=on-failure` policy then applies.
+
+Run these commands as the worker service account with the same protected
+environment as the service:
+
+```sh
+python manage.py securewise_worker --prepare-runtime-images --check-connectivity
+python manage.py securewise_worker --verify-running --expected-revision <full-commit-sha>
+```
+
+The first command verifies image preparation plus database registration and
+heartbeat without claiming work. The second requires a fresh online worker
+registration for the host, a successful database `SELECT 1`, and the expected
+commit revision. Its `SECUREWISE_WORKER_HEALTH=` JSON output contains only
+sanitized revision, capability, image, isolation, database, and heartbeat
+status; it does not include worker IDs, hostnames, key fingerprints, or secret
+values. The authenticated worker-status API also reports aggregate runtime
+image availability and worker revisions without exposing host identifiers.
+
+## AWS SSM deployment document
+
+The reviewed `SecureWiseDeployWorkers` definition is version-controlled at
+`deploy/aws/ssm/SecureWiseDeployWorkers.yaml`. It preserves the supplied
+deployment path: the existing lock, clean checkout, trusted `main` fetch,
+worktree build, `securewise-worker:local` image tag, systemd service names,
+website egress service, and local rollback tag. It does not change IAM,
+database grants, network policy, or worker isolation.
+
+The workflow passes the successful main-branch commit as `ExpectedRevision`.
+The SSM document refuses to deploy if that SHA is invalid or no longer matches
+the fetched `main` head, builds it into the worker image as
+`SECUREWISE_WORKER_REVISION`, then restarts the existing services. The worker
+container startup performs its configured runtime-image preparation before it
+registers online. The document verifies service state and that both worker
+containers run the deployed image, then executes
+`manage.py securewise_worker --verify-running --expected-revision <revision>`
+inside both containers as their non-root runtime user. Each check queries the
+database, verifies restricted `auth_user` permissions, checks a fresh
+matching worker heartbeat, and probes runtime readiness and live egress proof.
+The deployment validates both reports with
+`scripts/validate_securewise_worker_health.py` in the main image, but emits
+only the primary worker's sanitized `SECUREWISE_WORKER_HEALTH=` line.
+GitHub Actions runs the same validator against that report before declaring
+deployment successful.
+
+The host image build is bounded to 20 minutes, worker readiness to 16 minutes
+40 seconds, and each service stop/start used for deployment or rollback to
+2 minutes. The SSM shell step has a 55-minute timeout; GitHub waits up to 55
+minutes 50 seconds in a 60-minute job, within the existing one-hour AWS role
+session. This leaves time for the bounded rollback to restore the prior image
+and revision rather than letting an unbounded build or health loop consume
+the entire deployment window.
+
+### Reviewed SSM document update
+
+Do not run these commands as part of application CI or without the normal
+production approval. First verify the AWS account/role and save the current
+default version for rollback:
+
+```sh
+aws sts get-caller-identity
+aws ssm describe-document --name SecureWiseDeployWorkers --region eu-central-1 \
+  --query 'Document.{DefaultVersion:DefaultVersion,LatestVersion:LatestVersion,Status:Status}' --output table
+PREVIOUS_DEFAULT=$(aws ssm describe-document --name SecureWiseDeployWorkers --region eu-central-1 \
+  --query 'Document.DefaultVersion' --output text)
+aws ssm get-document --name SecureWiseDeployWorkers --document-version "$PREVIOUS_DEFAULT" \
+  --document-format YAML --region eu-central-1 --query Content --output text
+```
+
+Review the version-controlled file and verify that the AWS account is the
+intended production account. Update the existing document (do not create a
+replacement), inspect the new version, and explicitly make it the default:
+
+```sh
+aws ssm update-document --name SecureWiseDeployWorkers \
+  --document-format YAML \
+  --document-version '$LATEST' \
+  --content file://deploy/aws/ssm/SecureWiseDeployWorkers.yaml \
+  --region eu-central-1
+NEW_VERSION=$(aws ssm describe-document --name SecureWiseDeployWorkers --region eu-central-1 \
+  --query 'Document.LatestVersion' --output text)
+aws ssm get-document --name SecureWiseDeployWorkers --document-version "$NEW_VERSION" \
+  --document-format YAML --region eu-central-1 --query Content --output text
+aws ssm update-document-default-version --name SecureWiseDeployWorkers \
+  --document-version "$NEW_VERSION" --region eu-central-1
+aws ssm describe-document --name SecureWiseDeployWorkers --region eu-central-1 \
+  --query 'Document.{DefaultVersion:DefaultVersion,LatestVersion:LatestVersion,Status:Status}' --output table
+```
+
+Merge PR #94 before promoting this document: the currently deployed worker
+image does not yet contain the post-start verification command. The first
+automatic invocation from the merged workflow will be rejected by the old
+document because it does not accept `ExpectedRevision`; this happens before
+the host command runs. After promoting and verifying the new SSM default,
+retry the failed deployment or dispatch the workflow on `main`:
+
+```sh
+gh workflow run securewise-worker-deployment.yml --ref main
+```
+
+Do not invoke the workflow until the new SSM version is the default.
+
+### Rollback
+
+If SSM document review or update fails, do not promote the new version. If it
+was made default, restore the saved version:
+
+```sh
+aws ssm update-document-default-version --name SecureWiseDeployWorkers \
+  --document-version "$PREVIOUS_DEFAULT" --region eu-central-1
+```
+
+The prior document version predates the required `ExpectedRevision` parameter,
+so the updated GitHub workflow will fail closed before dispatching it. Revert
+the paired workflow/code change before making further deployments with that
+old document version. Never work around the mismatch by dropping the revision
+or health checks.
+
+On any post-restart health-report or timeout failure, the SSM document invokes
+rollback explicitly. It stops both existing worker services, restores
+`securewise-worker:local` from the saved `securewise-worker:rollback` image
+tag and restores the previous revision markers before restarting the services.
+For a reviewed manual rollback after a successful rollout, use the existing
+host and lock, restore the rollback image tag, restart both services, and
+verify the restored image and worker revision before resuming deployments:
+
+```sh
+sudo flock -n /run/lock/securewise-deploy.lock /bin/bash -c '
+  revision=$(cat /opt/securewise/rollback-revision)
+  test "${#revision}" -eq 40
+  systemctl stop securewise-website-worker securewise-worker
+  docker tag securewise-worker:rollback securewise-worker:local
+  systemctl start securewise-worker securewise-website-worker
+  systemctl is-active --quiet securewise-worker
+  systemctl is-active --quiet securewise-website-worker
+  systemctl is-active --quiet securewise-website-egress.service
+  test "$(docker inspect -f "{{.Image}}" securewise-worker)" = "$(docker image inspect -f "{{.Id}}" securewise-worker:local)"
+  test "$(docker inspect -f "{{.Image}}" securewise-website-worker)" = "$(docker image inspect -f "{{.Id}}" securewise-worker:local)"
+  docker exec --user 10001:10001 securewise-worker \
+    python manage.py securewise_worker --verify-running --expected-revision "$revision"
+  printf "%s\n" "$revision" > /opt/securewise/revision
+'
+```
+
+No broader IAM permissions are required. The worker check confirms that the
+PostgreSQL worker role has no table privileges on `auth_user`; it does not
+inspect or disclose other database grants.
+
+## Recovery and retry policy
+
+The existing 30-minute lease still recovers jobs left in `worker_claimed`
+before execution. A job that was already running when its lease expires is
+marked failed instead of being automatically replayed. A user must explicitly
+retry it through the existing authorization-checked API, and retry is blocked
+while a worker still reports a fresh active lease for that job. Database
+connection errors use bounded reconnect backoff in the worker control loop;
+they do not automatically re-run an assessment that entered execution.
+
+When rolling back runtime configuration, disable the browser/API flags and
+trusted digest entries, restore the previously reviewed worker revision, then
+verify the matching revision and heartbeat. Do not rotate the shared
+encryption key, alter worker database grants, or delete assessment records.
+Remove only runtime images/resources verified to belong to SecureWise after
+confirming that no active job uses them.
+
+## Validation boundary
+
+Unit tests exercise configuration gating, sanitized health reports, rootless
+image preparation, isolated Playwright build context, stale-job behavior, and
+bounded database reconnects. They do not prove that the SSM default version
+has been updated, AWS workers or the production database are operational, or
+live assessments execute successfully.

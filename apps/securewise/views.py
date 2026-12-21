@@ -1698,6 +1698,15 @@ class ScanViewSet(viewsets.ModelViewSet):
                 {"detail": f"Cannot retry a scan with status '{scan.status}'."},
                 status=400,
             )
+        if SecureWiseWorkerRegistration.objects.filter(
+            active_job_id=str(scan.id),
+            active_job_type="scan",
+            active_job_started_at__gte=timezone.now() - timedelta(seconds=45),
+        ).exists():
+            return Response(
+                {"detail": "Retry blocked while a worker still holds an active lease for this scan."},
+                status=409,
+            )
         block_reason = self._url_authorization_block(scan)
         if block_reason:
             return Response({"detail": block_reason, "status": "blocked"}, status=409)
@@ -1927,6 +1936,15 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
             return Response(
                 {"detail": "Only failed AutoPentest sessions can be retried."},
                 status=status.HTTP_400_BAD_REQUEST,
+            )
+        if SecureWiseWorkerRegistration.objects.filter(
+            active_job_id=str(session.id),
+            active_job_type="pentest",
+            active_job_started_at__gte=timezone.now() - timedelta(seconds=45),
+        ).exists():
+            return Response(
+                {"detail": "Retry blocked while a worker still holds an active lease for this session."},
+                status=status.HTTP_409_CONFLICT,
             )
         if (
             not session.authorization_confirmed

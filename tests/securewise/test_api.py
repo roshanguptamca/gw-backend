@@ -805,6 +805,20 @@ class TestScanAPI:
             status="online",
             last_seen_at=timezone.now(),
         )
+        SecureWiseWorkerRegistration.objects.create(
+            worker_id="active-retry-dast-worker",
+            capabilities=["dast"],
+            metrics={"architecture": "amd64"},
+            status="online",
+            last_seen_at=timezone.now(),
+            active_job_id=str(scan.id),
+            active_job_type="scan",
+            active_job_started_at=timezone.now(),
+        )
+        blocked = auth_client.post(f"/api/securewise/scans/{scan.id}/retry/")
+        assert blocked.status_code == 409
+        SecureWiseWorkerRegistration.objects.filter(worker_id="active-retry-dast-worker").delete()
+
         resp = auth_client.post(f"/api/securewise/scans/{scan.id}/retry/")
         assert resp.status_code == 200
 

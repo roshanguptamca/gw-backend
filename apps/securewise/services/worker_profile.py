@@ -79,6 +79,17 @@ def autopentest_api_worker_configured() -> bool:
     return repository_id in configured_trusted_runtime_content()
 
 
+def browser_worker_configured() -> bool:
+    """Require an explicit browser opt-in and trusted runtime content before advertising Playwright."""
+    if os.environ.get("SECUREWISE_BROWSER_TESTING_ENABLED", "").strip().lower() != "true":
+        return False
+    if os.environ.get("SECUREWISE_RUNTIME_BUILDS_ENABLED", "").strip().lower() != "true":
+        return False
+    from apps.securewise.runtime.trust import configured_trusted_runtime_content
+
+    return bool(configured_trusted_runtime_content())
+
+
 def lightweight_scan_allowed(scan) -> bool:
     """Allow only repository-static jobs with no external target or runtime input."""
     return (

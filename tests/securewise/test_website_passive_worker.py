@@ -72,6 +72,7 @@ def test_capabilities_follow_actual_egress_proof(monkeypatch):
     proven = _register(monkeypatch, egress=True)
     assert set(proven.capabilities) == {"dast", "url_egress_restricted"}
     assert proven.metrics["worker_profile"] == "website_passive"
+    assert proven.metrics["host_egress_proof_fresh"] is True
     assert "docker_daemon" not in proven.capabilities
 
     unproven = _register(monkeypatch, egress=False)
