@@ -9,6 +9,12 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+import ssl
+import urllib.error
+import urllib.request
+
+import certifi
+from cryptography.fernet import InvalidToken
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
@@ -108,3 +114,105 @@ def check_private_access(url: str, token: str) -> tuple[bool, str]:
     except Exception as exc:
         logger.exception("Private repository access check failed")
         return False, f"Repository access check failed: {exc}"
+
+
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    """Do not forward authorization headers to a redirected destination."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def check_github_cloud_access(url: str, token: str) -> tuple[bool, str]:
+    """Verify GitHub Contents: Read permission without putting a token in a Git URL."""
+    try:
+        parsed = urlparse(normalize_url(url))
+        parts = parsed.path.strip("/").split("/")
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != "github.com"
+            or parsed.port not in (None, 443)
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or len(parts) != 2
+            or any(not re.fullmatch(r"[A-Za-z0-9_.-]+", part) or part in (".", "..") for part in parts)
+        ):
+            return False, "Use a canonical HTTPS GitHub repository URL."
+    except ValueError:
+        return False, "Invalid GitHub repository URL."
+
+    if not token:
+        return False, "No credential is stored for this integration."
+
+    # The commits endpoint requires Contents: read, unlike /user or metadata alone.
+    owner, repository = parts
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{owner}/{repository}/commits?per_page=1",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "SecureWise-SASP/1.0",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        context = ssl.create_default_context(cafile=certifi.where())
+        opener = urllib.request.build_opener(_RejectRedirects(), urllib.request.HTTPSHandler(context=context))
+        with opener.open(request, timeout=10) as response:
+            if response.status == 200:
+                return True, "GitHub repository contents read access verified."
+            return False, "GitHub returned an unexpected repository access response."
+    except urllib.error.HTTPError as error:
+        if error.code == 401:
+            return False, "GitHub rejected the credential (HTTP 401). Reconnect the integration."
+        if error.code == 403:
+            if error.headers and error.headers.get("X-RateLimit-Remaining") == "0":
+                return False, "GitHub API rate limit reached. Retry after the reset."
+            return False, "GitHub denied repository contents access (HTTP 403). Check token policy and Contents: Read."
+        if error.code == 404:
+            return False, "GitHub could not resolve the repository with this credential (HTTP 404)."
+        if error.code == 409:
+            return False, "GitHub repository has no usable commits yet (HTTP 409)."
+        if error.code == 429:
+            return False, "GitHub API rate limit reached. Retry later."
+        if 300 <= error.code < 400:
+            return False, "GitHub redirected the repository request. Verify the canonical repository URL."
+        return False, f"GitHub repository access check failed (HTTP {error.code})."
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False, "Could not securely reach the GitHub API. Check server networking and TLS trust."
+
+
+def check_integration_access(url: str, integration) -> tuple[bool, str]:
+    """Bind the credential to its configured provider origin before attempting access."""
+    try:
+        requested = urlparse(url)
+        configured = urlparse(integration.base_url)
+        if (
+            requested.scheme != "https"
+            or configured.scheme != "https"
+            or not requested.hostname
+            or requested.hostname != configured.hostname
+            or (requested.port or 443) != (configured.port or 443)
+            or requested.username is not None
+            or requested.password is not None
+            or configured.username is not None
+            or configured.password is not None
+            or requested.query
+            or requested.fragment
+        ):
+            return False, "Repository URL must use the configured integration's HTTPS provider origin."
+    except ValueError:
+        return False, "Invalid repository or integration URL."
+
+    try:
+        token = integration.get_token()
+    except InvalidToken:
+        return False, "Stored integration credential cannot be decrypted. Reconnect this integration."
+    if not token:
+        return False, "No credential is stored for this integration."
+
+    if integration.provider == "github" and requested.hostname == "github.com":
+        return check_github_cloud_access(url, token)
+    return check_private_access(url, token)
