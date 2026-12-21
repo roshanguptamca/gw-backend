@@ -105,15 +105,22 @@ container startup performs its configured runtime-image preparation before it
 registers online. The document verifies service state and that both worker
 containers run the deployed image, then executes
 `manage.py securewise_worker --verify-running --expected-revision <revision>`
-inside the main worker container as its non-root runtime user. That check
-queries the database, verifies the restricted `auth_user` permissions, checks
-a fresh matching worker heartbeat, and probes the live rootless Docker daemon
-and runtime images. It emits one sanitized `SECUREWISE_WORKER_HEALTH=` line.
-The website worker is independently checked for its matching revision,
-heartbeat, database isolation, and live egress proof; only the main worker's
-report is emitted. The GitHub workflow independently validates that report's
-structure, revision, heartbeat, database isolation, configured capabilities,
-images, and rootless Docker before declaring deployment successful.
+inside both containers as their non-root runtime user. Each check queries the
+database, verifies restricted `auth_user` permissions, checks a fresh
+matching worker heartbeat, and probes runtime readiness and live egress proof.
+The deployment validates both reports with
+`scripts/validate_securewise_worker_health.py` in the main image, but emits
+only the primary worker's sanitized `SECUREWISE_WORKER_HEALTH=` line.
+GitHub Actions runs the same validator against that report before declaring
+deployment successful.
+
+The host image build is bounded to 20 minutes, worker readiness to 16 minutes
+40 seconds, and each service stop/start used for deployment or rollback to
+2 minutes. The SSM shell step has a 55-minute timeout; GitHub waits up to 55
+minutes 50 seconds in a 60-minute job, within the existing one-hour AWS role
+session. This leaves time for the bounded rollback to restore the prior image
+and revision rather than letting an unbounded build or health loop consume
+the entire deployment window.
 
 ### Reviewed SSM document update
 
@@ -180,13 +187,13 @@ the paired workflow/code change before making further deployments with that
 old document version. Never work around the mismatch by dropping the revision
 or health checks.
 
-During a failed host rollout, the SSM document stops both existing worker
-services, restores `securewise-worker:local` from the saved
-`securewise-worker:rollback` image tag and restores the previous revision
-marker before restarting the services. For a reviewed manual rollback after a
-successful rollout, use the existing host and lock, restore the rollback image
-tag, restart both services, and verify the restored image and worker revision
-before resuming deployments:
+On any post-restart health-report or timeout failure, the SSM document invokes
+rollback explicitly. It stops both existing worker services, restores
+`securewise-worker:local` from the saved `securewise-worker:rollback` image
+tag and restores the previous revision markers before restarting the services.
+For a reviewed manual rollback after a successful rollout, use the existing
+host and lock, restore the rollback image tag, restart both services, and
+verify the restored image and worker revision before resuming deployments:
 
 ```sh
 sudo flock -n /run/lock/securewise-deploy.lock /bin/bash -c '

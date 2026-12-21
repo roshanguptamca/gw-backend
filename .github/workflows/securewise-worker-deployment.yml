@@ -15,8 +15,12 @@ jobs:
   deploy:
     if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::825834484046:role/SecureWiseGitHubDeployment
@@ -33,83 +37,20 @@ jobs:
             echo "::error::Expected worker revision must be a full lowercase Git commit SHA."
             exit 1
           fi
-          command_id=$(aws ssm send-command --document-name SecureWiseDeployWorkers --instance-ids i-08db39cd134b06ecf --parameters "ExpectedRevision=$EXPECTED_REVISION" --timeout-seconds 1800 --query Command.CommandId --output text)
+          command_id=$(aws ssm send-command --document-name SecureWiseDeployWorkers --instance-ids i-08db39cd134b06ecf --parameters "ExpectedRevision=$EXPECTED_REVISION" --timeout-seconds 3300 --query Command.CommandId --output text)
           echo "SSM command: $command_id"
-          for attempt in $(seq 1 190); do
+          for attempt in $(seq 1 335); do
             status=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id i-08db39cd134b06ecf --query Status --output text 2>/dev/null || echo Pending)
             case "$status" in
               Success)
                 invocation_output=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id i-08db39cd134b06ecf --query StandardOutputContent --output text)
-                SSM_OUTPUT="$invocation_output" python3 - "$EXPECTED_REVISION" <<'PY'
-          import json
-          import os
-          import sys
-
-          expected_revision = sys.argv[1]
-          output = os.environ.get("SSM_OUTPUT", "")
-          reports = [
-              line.split("=", 1)[1]
-              for line in output.splitlines()
-              if line.startswith("SECUREWISE_WORKER_HEALTH=")
-          ]
-          if len(reports) != 1:
-              raise SystemExit("SSM deployment succeeded without one verifiable SecureWise worker health report.")
-          try:
-              report = json.loads(reports[0])
-          except (TypeError, ValueError):
-              raise SystemExit("SecureWise worker health report is invalid JSON.")
-          if not isinstance(report, dict):
-              raise SystemExit("SecureWise worker health report has an invalid structure.")
-
-          raw_capabilities = report.get("capabilities")
-          raw_isolation = report.get("isolation_capabilities")
-          images = report.get("runtime_images")
-          configuration = report.get("runtime_configuration")
-          if (
-              not isinstance(raw_capabilities, list)
-              or not all(isinstance(item, str) for item in raw_capabilities)
-              or not isinstance(raw_isolation, list)
-              or not all(isinstance(item, str) for item in raw_isolation)
-              or not isinstance(images, dict)
-              or not isinstance(configuration, dict)
-          ):
-              raise SystemExit("SecureWise worker health report is missing capability or runtime details.")
-          capabilities = set(raw_capabilities)
-          isolation = set(raw_isolation)
-          if report.get("database_connected") is not True:
-              raise SystemExit("SecureWise worker database connectivity was not verified.")
-          if report.get("restricted_auth_table_access") != "verified":
-              raise SystemExit("SecureWise worker database isolation was not verified.")
-          if report.get("worker_revision") != expected_revision:
-              raise SystemExit("The running SecureWise worker revision does not match the deployed commit.")
-          heartbeat_age = report.get("heartbeat_age_seconds")
-          if not isinstance(heartbeat_age, int) or not 0 <= heartbeat_age <= 45:
-              raise SystemExit("SecureWise worker heartbeat is missing or stale.")
-          if configuration.get("authenticated_api") and "autopentest_authenticated_api" not in capabilities:
-              raise SystemExit("Authenticated API runtime is configured but not advertised as ready.")
-          if configuration.get("browser") and "playwright" not in capabilities:
-              raise SystemExit("Browser runtime is configured but Playwright is not advertised as ready.")
-          if "autopentest_authenticated_api" in capabilities:
-              if not images.get("api_request_runner") or "docker_rootless" not in isolation:
-                  raise SystemExit("Authenticated API capability lacks its image or rootless Docker.")
-          if "playwright" in capabilities:
-              if not images.get("playwright") or "docker_rootless" not in isolation:
-                  raise SystemExit("Browser capability lacks its image or rootless Docker.")
-          if "url_egress_restricted" in capabilities and not report.get("host_egress_proof_fresh"):
-              raise SystemExit("URL assessment capability lacks a fresh host egress proof.")
-
-          print(
-              "Worker health verified: "
-              f"revision={report['worker_revision']} "
-              f"profile={report.get('worker_profile', 'unknown')} "
-              f"capabilities={','.join(sorted(capabilities)) or 'none'}"
-          )
-          PY
+                printf '%s\n' "$invocation_output" |
+                  python3 scripts/validate_securewise_worker_health.py --expected-revision "$EXPECTED_REVISION" --expected-count 1
                 exit 0
                 ;;
               Pending|InProgress|Delayed|Cancelling) sleep 10 ;;
               *) echo "::error::Worker deployment ended with $status"; exit 1 ;;
             esac
           done
-          echo "::error::Timed out waiting for deployment"
+          echo "::error::Timed out waiting for deployment and its rollback."
           exit 1
