@@ -567,11 +567,13 @@ CACHES = {
 if not DEBUG:
     REST_FRAMEWORK["DEFAULT_THROTTLE_CLASSES"] = [
         "rest_framework.throttling.AnonRateThrottle",
-        "rest_framework.throttling.UserRateThrottle",
+        "guidewisey.throttles.GuideWiseyUserRateThrottle",
+        "guidewisey.throttles.SecureWiseReadRateThrottle",
     ]
     REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"] = {
         "anon": "100/day",
         "user": "1000/day",
+        "securewise_read": "600/day",
         "futurewave_anon_create": FUTUREWAVE_ANON_CREATE_RATE,
         "futurewave_user_create": FUTUREWAVE_USER_CREATE_RATE,
         "futurewave_verify": FUTUREWAVE_VERIFY_RATE,
@@ -589,6 +591,7 @@ else:
     REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"] = {
         "anon": "100000/day",
         "user": "100000/day",
+        "securewise_read": "100000/day",
         "futurewave_anon_create": "10000/hour",
         "futurewave_user_create": "10000/hour",
         "futurewave_verify": "10000/hour",
