@@ -66,9 +66,10 @@ class ScannerRunner:
         scan.save(update_fields=["status", "started_at", "progress", "scanner_metadata"])
         logger.info("Scan %s claimed by worker %s and started", scan.id, worker_id or "unknown")
 
+        # Use the stored FK: the isolated worker cannot SELECT the auth user table.
         SecureWiseAuditLog.objects.create(
             organization=scan.organization,
-            user=scan.triggered_by,
+            user_id=scan.triggered_by_id,
             event="scan_started",
             target_type="SecureWiseScan",
             target_id=str(scan.id),
@@ -113,7 +114,7 @@ class ScannerRunner:
         if new_count:
             SecureWiseAuditLog.objects.create(
                 organization=scan.organization,
-                user=scan.triggered_by,
+                user_id=scan.triggered_by_id,
                 event="finding_created",
                 target_type="SecureWiseScan",
                 target_id=str(scan.id),
@@ -122,7 +123,7 @@ class ScannerRunner:
         if reopened_count:
             SecureWiseAuditLog.objects.create(
                 organization=scan.organization,
-                user=scan.triggered_by,
+                user_id=scan.triggered_by_id,
                 event="finding_reopened",
                 target_type="SecureWiseScan",
                 target_id=str(scan.id),
@@ -134,7 +135,7 @@ class ScannerRunner:
         if auto_resolved_count:
             SecureWiseAuditLog.objects.create(
                 organization=scan.organization,
-                user=scan.triggered_by,
+                user_id=scan.triggered_by_id,
                 event="finding_auto_resolved",
                 target_type="SecureWiseScan",
                 target_id=str(scan.id),
@@ -200,7 +201,7 @@ class ScannerRunner:
 
         SecureWiseAuditLog.objects.create(
             organization=scan.organization,
-            user=scan.triggered_by,
+            user_id=scan.triggered_by_id,
             event=(
                 "scan_completed"
                 if final_status in ("completed", "completed_with_warnings", "completed_partial")
