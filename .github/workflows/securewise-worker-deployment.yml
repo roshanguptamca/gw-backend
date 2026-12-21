@@ -37,13 +37,13 @@ jobs:
             echo "::error::Expected worker revision must be a full lowercase Git commit SHA."
             exit 1
           fi
-          command_id=$(aws ssm send-command --document-name SecureWiseDeployWorkers --instance-ids i-08db39cd134b06ecf --parameters "ExpectedRevision=$EXPECTED_REVISION" --timeout-seconds 3300 --query Command.CommandId --output text)
+          command_id=$(aws ssm send-command --document-name SecureWiseDeployWorkers --instance-ids i-0232bef39fbec06f8 --parameters "ExpectedRevision=$EXPECTED_REVISION" --timeout-seconds 3300 --query Command.CommandId --output text)
           echo "SSM command: $command_id"
           for attempt in $(seq 1 335); do
-            status=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id i-08db39cd134b06ecf --query Status --output text 2>/dev/null || echo Pending)
+            status=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id i-0232bef39fbec06f8 --query Status --output text 2>/dev/null || echo Pending)
             case "$status" in
               Success)
-                invocation_output=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id i-08db39cd134b06ecf --query StandardOutputContent --output text)
+                invocation_output=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id i-0232bef39fbec06f8 --query StandardOutputContent --output text)
                 printf '%s\n' "$invocation_output" |
                   python3 scripts/validate_securewise_worker_health.py --expected-revision "$EXPECTED_REVISION" --expected-count 1
                 exit 0
