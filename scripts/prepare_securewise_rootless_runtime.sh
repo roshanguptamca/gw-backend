@@ -8,7 +8,7 @@ source /etc/os-release
 for cmd in rootlesskit slirp4netns newuidmap newgidmap docker curl gpg loginctl runuser; do command -v "$cmd" >/dev/null; done
 version="$(docker version --format '{{.Server.Version}}')"
 [[ "$version" == 29.1.3 ]] || { echo "Engine version must be reviewed before changing pin"; exit 2; }
-repo="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+repo="$(git rev-parse --show-toplevel)"
 tmp="$(mktemp -d /tmp/securewise-runtime.XXXXXXXX)"
 trap 'rm -rf "$tmp"' EXIT
 chmod 755 "$tmp"
