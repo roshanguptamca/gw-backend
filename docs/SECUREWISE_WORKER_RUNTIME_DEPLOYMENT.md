@@ -151,8 +151,18 @@ aws ssm describe-document --name SecureWiseDeployWorkers --region eu-central-1 \
   --query 'Document.{DefaultVersion:DefaultVersion,LatestVersion:LatestVersion,Status:Status}' --output table
 ```
 
-After review, the next successful main-branch deployment supplies
-`ExpectedRevision`; no manual production deployment is part of this PR.
+Merge PR #94 before promoting this document: the currently deployed worker
+image does not yet contain the post-start verification command. The first
+automatic invocation from the merged workflow will be rejected by the old
+document because it does not accept `ExpectedRevision`; this happens before
+the host command runs. After promoting and verifying the new SSM default,
+retry the failed deployment or dispatch the workflow on `main`:
+
+```sh
+gh workflow run securewise-worker-deployment.yml --ref main
+```
+
+Do not invoke the workflow until the new SSM version is the default.
 
 ### Rollback
 
