@@ -13,7 +13,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
-    if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')
+    # Fail closed while the cost-controlled worker replacement is not provisioned.
+    # Setting this flag does not create infrastructure or enforce a billing cap.
+    if: vars.SECUREWISE_WORKER_DEPLOYMENT_ENABLED == 'true' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
