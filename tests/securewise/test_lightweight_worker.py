@@ -5,12 +5,14 @@ from io import StringIO
 from types import SimpleNamespace
 
 from django.core.management import call_command
+from django.db import connection
 from django.utils import timezone
 
 import pytest
 
 from apps.securewise.models import (
     PentestSession,
+    SecureWiseAuditLog,
     SecureWiseMembership,
     SecureWiseOrganization,
     SecureWiseProject,
@@ -132,7 +134,16 @@ def test_lightweight_worker_runs_a_synthetic_static_queue_job(owner_and_project,
         last_seen_at=timezone.now(),
     )
 
-    assert process_next_job("synthetic-lightweight-job") == ("scan", str(scan.id))
+    def forbid_auth_user_reads(execute, sql, params, many, context):
+        assert "auth_user" not in sql.lower(), "isolated workers must not query the auth user table"
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(forbid_auth_user_reads):
+        assert process_next_job("synthetic-lightweight-job") == ("scan", str(scan.id))
+
+    assert SecureWiseAuditLog.objects.filter(
+        target_id=str(scan.id), event="scan_started", user_id=user.pk
+    ).exists()
 
     scan.refresh_from_db()
     assert scan.status == "completed_partial"
