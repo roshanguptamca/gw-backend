@@ -2,6 +2,7 @@ import argparse
 import json
 import socket
 from io import StringIO
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from django.core.management.base import CommandError
@@ -12,6 +13,7 @@ import pytest
 
 from apps.securewise.management.commands import securewise_runtime_digest, securewise_worker
 from apps.securewise.models import SecureWiseWorkerRegistration
+from apps.securewise.runtime import worker_images
 
 
 def test_digest_command_reports_exact_repository_digest(monkeypatch, tmp_path):
@@ -60,15 +62,26 @@ def test_worker_command_retries_database_connection_without_retrying_a_job(monke
 
 
 @pytest.mark.django_db
-def test_verify_running_reports_revision_and_sanitized_readiness():
+def test_verify_running_reports_revision_and_sanitized_readiness(monkeypatch):
     revision = "a" * 40
+    monkeypatch.setattr(
+        worker_images,
+        "runtime_image_status",
+        lambda: {
+            "docker_available": True,
+            "docker_rootless": True,
+            "api_request_runner": True,
+            "playwright": False,
+        },
+    )
     SecureWiseWorkerRegistration.objects.create(
         worker_id=f"{socket.gethostname()}-1234-synthetic",
         capabilities=["autopentest_authenticated_api", "docker_daemon"],
         metrics={
             "worker_profile": "autopentest_api",
             "worker_revision": revision,
-            "runtime_images": {"api_request_runner": True, "playwright": False},
+            "runtime_images": {"api_request_runner": False, "playwright": True},
+            "runtime_configuration": {"authenticated_api": True, "browser": False},
             "docker_available": True,
             "isolation_capabilities": ["docker_rootless"],
         },
@@ -90,6 +103,44 @@ def test_verify_running_reports_revision_and_sanitized_readiness():
     assert report["database_connected"] is True
     assert report["runtime_images"] == {"api_request_runner": True, "playwright": False}
     assert "1234-synthetic" not in output.getvalue()
+
+
+def test_verify_running_rejects_configured_runtime_without_capability():
+    registration = SimpleNamespace(
+        capabilities=[],
+        metrics={"runtime_configuration": {"authenticated_api": True, "browser": False}},
+    )
+
+    with pytest.raises(CommandError, match="configured but not advertised"):
+        securewise_worker.Command(stdout=StringIO(), stderr=StringIO())._validate_running_worker_runtime(
+            registration,
+            {
+                "docker_available": True,
+                "docker_rootless": True,
+                "api_request_runner": False,
+                "playwright": False,
+            },
+            False,
+        )
+
+
+def test_verify_running_rejects_missing_live_runtime_image():
+    registration = SimpleNamespace(
+        capabilities=["playwright"],
+        metrics={"runtime_configuration": {"authenticated_api": False, "browser": True}},
+    )
+
+    with pytest.raises(CommandError, match="Browser capability lacks its image"):
+        securewise_worker.Command(stdout=StringIO(), stderr=StringIO())._validate_running_worker_runtime(
+            registration,
+            {
+                "docker_available": True,
+                "docker_rootless": True,
+                "api_request_runner": False,
+                "playwright": False,
+            },
+            False,
+        )
 
 
 def test_connectivity_probe_never_claims_a_job(monkeypatch):

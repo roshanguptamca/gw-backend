@@ -88,36 +88,117 @@ status; it does not include worker IDs, hostnames, key fingerprints, or secret
 values. The authenticated worker-status API also reports aggregate runtime
 image availability and worker revisions without exposing host identifiers.
 
-## Existing AWS SSM deployment boundary
+## AWS SSM deployment document
 
-`.github/workflows/securewise-worker-deployment.yml` invokes the existing
-`SecureWiseDeployWorkers` SSM document without parameters. The document source
-is external to this repository and was not available for review. Therefore,
-this repository change does not guess its parameters or modify its content.
-The workflow now fails closed unless the SSM command returns exactly one
-sanitized health report proving the deployed revision, fresh worker heartbeat,
-database connectivity and restricted `auth_user` table privileges, and
-consistency between advertised API/browser capabilities and the required
-rootless images. The current external document must be updated to invoke the
-post-start verification command below before that workflow check can pass.
+The reviewed `SecureWiseDeployWorkers` definition is version-controlled at
+`deploy/aws/ssm/SecureWiseDeployWorkers.yaml`. It preserves the supplied
+deployment path: the existing lock, clean checkout, trusted `main` fetch,
+worktree build, `securewise-worker:local` image tag, systemd service names,
+website egress service, and local rollback tag. It does not change IAM,
+database grants, network policy, or worker isolation.
 
-Before claiming end-to-end deployment verification, update the reviewed SSM
-document to install the tracked systemd unit and run
+The workflow passes the successful main-branch commit as `ExpectedRevision`.
+The SSM document refuses to deploy if that SHA is invalid or no longer matches
+the fetched `main` head, builds it into the worker image as
+`SECUREWISE_WORKER_REVISION`, then restarts the existing services. The worker
+container startup performs its configured runtime-image preparation before it
+registers online. The document verifies service state and that both worker
+containers run the deployed image, then executes
 `manage.py securewise_worker --verify-running --expected-revision <revision>`
-after restart, then make the workflow require the sanitized health report.
-First inspect the document and its parameter contract with approved read-only
-AWS access:
+inside the main worker container as its non-root runtime user. That check
+queries the database, verifies the restricted `auth_user` permissions, checks
+a fresh matching worker heartbeat, and probes the live rootless Docker daemon
+and runtime images. It emits one sanitized `SECUREWISE_WORKER_HEALTH=` line.
+The website worker is independently checked for its matching revision,
+heartbeat, database isolation, and live egress proof; only the main worker's
+report is emitted. The GitHub workflow independently validates that report's
+structure, revision, heartbeat, database isolation, configured capabilities,
+images, and rootless Docker before declaring deployment successful.
+
+### Reviewed SSM document update
+
+Do not run these commands as part of application CI or without the normal
+production approval. First verify the AWS account/role and save the current
+default version for rollback:
 
 ```sh
-aws ssm describe-document --name SecureWiseDeployWorkers --region eu-central-1 --query 'Document.Parameters' --output json
-aws ssm get-document --name SecureWiseDeployWorkers --document-format YAML --region eu-central-1 --query Content --output text
-aws ssm list-document-versions --name SecureWiseDeployWorkers --region eu-central-1 --output table
+aws sts get-caller-identity
+aws ssm describe-document --name SecureWiseDeployWorkers --region eu-central-1 \
+  --query 'Document.{DefaultVersion:DefaultVersion,LatestVersion:LatestVersion,Status:Status}' --output table
+PREVIOUS_DEFAULT=$(aws ssm describe-document --name SecureWiseDeployWorkers --region eu-central-1 \
+  --query 'Document.DefaultVersion' --output text)
+aws ssm get-document --name SecureWiseDeployWorkers --document-version "$PREVIOUS_DEFAULT" \
+  --document-format YAML --region eu-central-1 --query Content --output text
 ```
 
-No broader IAM permissions are required by the worker code in this change.
-Do not replace the SSM document or change its IAM policy without review. The
-worker code checks that the PostgreSQL worker role has no table privileges on
-`auth_user`; it does not inspect or disclose other database grants.
+Review the version-controlled file and verify that the AWS account is the
+intended production account. Update the existing document (do not create a
+replacement), inspect the new version, and explicitly make it the default:
+
+```sh
+aws ssm update-document --name SecureWiseDeployWorkers \
+  --document-format YAML \
+  --document-version '$LATEST' \
+  --content file://deploy/aws/ssm/SecureWiseDeployWorkers.yaml \
+  --region eu-central-1
+NEW_VERSION=$(aws ssm describe-document --name SecureWiseDeployWorkers --region eu-central-1 \
+  --query 'Document.LatestVersion' --output text)
+aws ssm get-document --name SecureWiseDeployWorkers --document-version "$NEW_VERSION" \
+  --document-format YAML --region eu-central-1 --query Content --output text
+aws ssm update-document-default-version --name SecureWiseDeployWorkers \
+  --document-version "$NEW_VERSION" --region eu-central-1
+aws ssm describe-document --name SecureWiseDeployWorkers --region eu-central-1 \
+  --query 'Document.{DefaultVersion:DefaultVersion,LatestVersion:LatestVersion,Status:Status}' --output table
+```
+
+After review, the next successful main-branch deployment supplies
+`ExpectedRevision`; no manual production deployment is part of this PR.
+
+### Rollback
+
+If SSM document review or update fails, do not promote the new version. If it
+was made default, restore the saved version:
+
+```sh
+aws ssm update-document-default-version --name SecureWiseDeployWorkers \
+  --document-version "$PREVIOUS_DEFAULT" --region eu-central-1
+```
+
+The prior document version predates the required `ExpectedRevision` parameter,
+so the updated GitHub workflow will fail closed before dispatching it. Revert
+the paired workflow/code change before making further deployments with that
+old document version. Never work around the mismatch by dropping the revision
+or health checks.
+
+During a failed host rollout, the SSM document stops both existing worker
+services, restores `securewise-worker:local` from the saved
+`securewise-worker:rollback` image tag and restores the previous revision
+marker before restarting the services. For a reviewed manual rollback after a
+successful rollout, use the existing host and lock, restore the rollback image
+tag, restart both services, and verify the restored image and worker revision
+before resuming deployments:
+
+```sh
+sudo flock -n /run/lock/securewise-deploy.lock /bin/bash -c '
+  revision=$(cat /opt/securewise/rollback-revision)
+  test "${#revision}" -eq 40
+  systemctl stop securewise-website-worker securewise-worker
+  docker tag securewise-worker:rollback securewise-worker:local
+  systemctl start securewise-worker securewise-website-worker
+  systemctl is-active --quiet securewise-worker
+  systemctl is-active --quiet securewise-website-worker
+  systemctl is-active --quiet securewise-website-egress.service
+  test "$(docker inspect -f "{{.Image}}" securewise-worker)" = "$(docker image inspect -f "{{.Id}}" securewise-worker:local)"
+  test "$(docker inspect -f "{{.Image}}" securewise-website-worker)" = "$(docker image inspect -f "{{.Id}}" securewise-worker:local)"
+  docker exec --user 10001:10001 securewise-worker \
+    python manage.py securewise_worker --verify-running --expected-revision "$revision"
+  printf "%s\n" "$revision" > /opt/securewise/revision
+'
+```
+
+No broader IAM permissions are required. The worker check confirms that the
+PostgreSQL worker role has no table privileges on `auth_user`; it does not
+inspect or disclose other database grants.
 
 ## Recovery and retry policy
 
@@ -129,16 +210,17 @@ while a worker still reports a fresh active lease for that job. Database
 connection errors use bounded reconnect backoff in the worker control loop;
 they do not automatically re-run an assessment that entered execution.
 
-For rollback, disable the browser/API flags and trusted digest entries, restore
-the previously reviewed worker revision, then verify the matching revision
-and heartbeat. Do not rotate the shared encryption key, alter worker database
-grants, or delete assessment records. Remove only runtime images/resources
-verified to belong to SecureWise after confirming that no active job uses
-them.
+When rolling back runtime configuration, disable the browser/API flags and
+trusted digest entries, restore the previously reviewed worker revision, then
+verify the matching revision and heartbeat. Do not rotate the shared
+encryption key, alter worker database grants, or delete assessment records.
+Remove only runtime images/resources verified to belong to SecureWise after
+confirming that no active job uses them.
 
 ## Validation boundary
 
 Unit tests exercise configuration gating, sanitized health reports, rootless
 image preparation, isolated Playwright build context, stale-job behavior, and
-bounded database reconnects. They do not prove that AWS workers, the external
-SSM document, the production database, or live assessments are operational.
+bounded database reconnects. They do not prove that the SSM default version
+has been updated, AWS workers or the production database are operational, or
+live assessments execute successfully.

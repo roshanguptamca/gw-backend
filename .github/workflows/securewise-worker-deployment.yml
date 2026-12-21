@@ -29,7 +29,11 @@ jobs:
           EXPECTED_REVISION: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -euo pipefail
-          command_id=$(aws ssm send-command --document-name SecureWiseDeployWorkers --instance-ids i-08db39cd134b06ecf --timeout-seconds 1800 --query Command.CommandId --output text)
+          if [[ ! "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Expected worker revision must be a full lowercase Git commit SHA."
+            exit 1
+          fi
+          command_id=$(aws ssm send-command --document-name SecureWiseDeployWorkers --instance-ids i-08db39cd134b06ecf --parameters "ExpectedRevision=$EXPECTED_REVISION" --timeout-seconds 1800 --query Command.CommandId --output text)
           echo "SSM command: $command_id"
           for attempt in $(seq 1 190); do
             status=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id i-08db39cd134b06ecf --query Status --output text 2>/dev/null || echo Pending)

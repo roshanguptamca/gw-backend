@@ -146,6 +146,11 @@ class Command(BaseCommand):
             restricted_auth_table_access = self._verify_restricted_database_access()
         except DatabaseError as exc:
             raise CommandError("Worker database connectivity check failed.") from exc
+        from apps.securewise.runtime.worker_images import runtime_image_status
+        from apps.securewise.services.url_security import url_egress_enforced
+
+        live_runtime = runtime_image_status()
+        live_egress_proof_fresh = url_egress_enforced()
 
         now = timezone.now()
         registrations = SecureWiseWorkerRegistration.objects.filter(
@@ -165,13 +170,46 @@ class Command(BaseCommand):
                 raise CommandError("No fresh worker registration reports the expected deployed revision.")
             raise CommandError("No fresh worker registration was found for this host.")
 
+        self._validate_running_worker_runtime(selected, live_runtime, live_egress_proof_fresh)
         self._write_health_report(
             selected,
             database_connected=True,
             restricted_auth_table_access=restricted_auth_table_access,
             jobs_claimed=0,
             heartbeat_age_seconds=max(0, int((now - selected.last_seen_at).total_seconds())),
+            live_runtime=live_runtime,
+            live_egress_proof_fresh=live_egress_proof_fresh,
         )
+
+    def _validate_running_worker_runtime(
+        self,
+        registration,
+        live_runtime: dict[str, bool],
+        live_egress_proof_fresh: bool,
+    ) -> None:
+        metrics = registration.metrics if isinstance(registration.metrics, dict) else {}
+        configuration = metrics.get("runtime_configuration", {})
+        if not isinstance(configuration, dict):
+            raise CommandError("Worker runtime configuration could not be verified.")
+        capabilities = set(registration.capabilities or ())
+        isolation = {"docker_rootless"} if live_runtime.get("docker_rootless") is True else set()
+        images = {
+            "api_request_runner": live_runtime.get("api_request_runner") is True,
+            "playwright": live_runtime.get("playwright") is True,
+        }
+
+        if configuration.get("authenticated_api") is True and "autopentest_authenticated_api" not in capabilities:
+            raise CommandError("Authenticated API runtime is configured but not advertised as ready.")
+        if configuration.get("browser") is True and "playwright" not in capabilities:
+            raise CommandError("Browser runtime is configured but Playwright is not advertised as ready.")
+        if "autopentest_authenticated_api" in capabilities and (
+            not images["api_request_runner"] or "docker_rootless" not in isolation
+        ):
+            raise CommandError("Authenticated API capability lacks its image or rootless Docker.")
+        if "playwright" in capabilities and (not images["playwright"] or "docker_rootless" not in isolation):
+            raise CommandError("Browser capability lacks its image or rootless Docker.")
+        if "url_egress_restricted" in capabilities and not live_egress_proof_fresh:
+            raise CommandError("URL assessment capability lacks a fresh host egress proof.")
 
     def _write_health_report(
         self,
@@ -181,8 +219,28 @@ class Command(BaseCommand):
         jobs_claimed: int,
         heartbeat_age_seconds: int = 0,
         restricted_auth_table_access: str = "not_checked",
+        live_runtime: dict[str, bool] | None = None,
+        live_egress_proof_fresh: bool | None = None,
     ) -> None:
         metrics = registration.metrics if isinstance(registration.metrics, dict) else {}
+        runtime_images = (
+            {
+                "api_request_runner": live_runtime.get("api_request_runner") is True,
+                "playwright": live_runtime.get("playwright") is True,
+            }
+            if live_runtime is not None
+            else metrics.get("runtime_images", {})
+        )
+        docker_available = (
+            live_runtime.get("docker_available") is True
+            if live_runtime is not None
+            else bool(metrics.get("docker_available"))
+        )
+        isolation_capabilities = (
+            ("docker_rootless",)
+            if live_runtime is not None and live_runtime.get("docker_rootless") is True
+            else metrics.get("isolation_capabilities", ())
+        )
         report = {
             "database_connected": database_connected,
             "restricted_auth_table_access": restricted_auth_table_access,
@@ -191,11 +249,15 @@ class Command(BaseCommand):
             "worker_profile": metrics.get("worker_profile", "unknown"),
             "worker_revision": metrics.get("worker_revision", "unknown"),
             "capabilities": sorted(registration.capabilities or ()),
-            "runtime_images": metrics.get("runtime_images", {}),
+            "runtime_images": runtime_images,
             "runtime_configuration": metrics.get("runtime_configuration", {}),
-            "docker_available": bool(metrics.get("docker_available")),
-            "isolation_capabilities": sorted(metrics.get("isolation_capabilities", ())),
-            "host_egress_proof_fresh": bool(metrics.get("host_egress_proof_fresh")),
+            "docker_available": docker_available,
+            "isolation_capabilities": sorted(isolation_capabilities),
+            "host_egress_proof_fresh": (
+                live_egress_proof_fresh
+                if live_egress_proof_fresh is not None
+                else bool(metrics.get("host_egress_proof_fresh"))
+            ),
             "scanner_availability": metrics.get("scanner_availability", {}),
         }
         self.stdout.write(f"SECUREWISE_WORKER_HEALTH={json.dumps(report, sort_keys=True)}")
