@@ -141,9 +141,7 @@ def test_lightweight_worker_runs_a_synthetic_static_queue_job(owner_and_project,
     with connection.execute_wrapper(forbid_auth_user_reads):
         assert process_next_job("synthetic-lightweight-job") == ("scan", str(scan.id))
 
-    assert SecureWiseAuditLog.objects.filter(
-        target_id=str(scan.id), event="scan_started", user_id=user.pk
-    ).exists()
+    assert SecureWiseAuditLog.objects.filter(target_id=str(scan.id), event="scan_started", user_id=user.pk).exists()
 
     scan.refresh_from_db()
     assert scan.status == "completed_partial"
