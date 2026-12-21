@@ -58,6 +58,6 @@ ctx="$tmp/playwright"
 mkdir -p "$ctx"
 git -C "$repo" archive HEAD Dockerfile.securewise-playwright apps/securewise/browser/runner.cjs | tar -xf - -C "$ctx"
 test "$(df -Pk "$home" | awk 'NR==2 {print $4}')" -gt 6000000
-as_runtime timeout 300 docker build --pull=false -f "$ctx/Dockerfile.securewise-playwright" -t securewise-playwright:local "$ctx"
-as_runtime docker image inspect securewise-playwright:local --format 'Playwright image present: {{.Id}}'
+as_runtime timeout 300 docker build --pull=false -f "$ctx/Dockerfile.securewise-playwright" -t securewise-playwright:1.57.0 "$ctx"
+as_runtime docker image inspect securewise-playwright:1.57.0 --format 'Playwright image present: {{.Id}}'
 echo "Preparation only complete. Dedicated ACC host, reviewed fixture, authorization and key checks remain mandatory before enabling advanced profiles."
