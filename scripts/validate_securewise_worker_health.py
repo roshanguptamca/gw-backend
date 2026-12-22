@@ -60,7 +60,7 @@ def validate_reports(lines: list[str], expected_revision: str, expected_count: i
             raise ValueError(f"SecureWise worker {index} database isolation was not verified.")
         if report.get("worker_revision") != expected_revision:
             raise ValueError(f"SecureWise worker {index} revision does not match the deployed commit.")
-        required_capabilities = {"sast", "sca", "secrets", "iac", "api", "dast", "container"}
+        required_capabilities = {"sast", "sca", "secrets", "iac", "api", "dast", "container", "playwright"}
         missing_capabilities = sorted(required_capabilities - capability_set)
         if missing_capabilities:
             raise ValueError(

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from scripts import wait_for_render_deployment
+from scripts import discover_securewise_worker, wait_for_render_deployment
 from scripts.validate_securewise_worker_health import validate_reports
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -80,7 +80,7 @@ def test_github_deployment_passes_expected_revision_to_ssm():
     )
     step = next(step for step in workflow["jobs"]["deploy"]["steps"] if step.get("name") == "Deploy and verify workers")
 
-    assert '[[ ! "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]' in step["run"]
+    assert '[[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]' in step["run"]
     assert '--parameters "ExpectedRevision=$EXPECTED_REVISION"' in step["run"]
     assert "--timeout-seconds 3300" in step["run"]
     assert "seq 1 335" in step["run"]
@@ -95,7 +95,8 @@ def test_github_deployment_passes_expected_revision_to_ssm():
     assert workflow["on"]["workflow_run"]["workflows"] == ["Backend CI"]
     assert workflow["on"]["workflow_run"]["branches"] == ["main"]
     assert "github.event.workflow_run.head_branch == 'main'" in deploy_job["if"]
-    assert "workflow_dispatch" not in workflow["on"]
+    assert "workflow_dispatch" in workflow["on"]
+    assert "github.ref == 'refs/heads/main'" in deploy_job["if"]
     step_names = [step.get("name", step.get("uses")) for step in deploy_job["steps"]]
     assert step_names.index("Wait for production backend and database migrations") < step_names.index(
         "aws-actions/configure-aws-credentials@v4"
@@ -113,6 +114,20 @@ def test_github_deployment_passes_expected_revision_to_ssm():
         step for step in deploy_job["steps"] if step.get("uses") == "aws-actions/configure-aws-credentials@v4"
     )
     assert aws_step["with"]["aws-region"] == "eu-central-1"
+    assert "allowed-account-ids" not in aws_step["with"]
+    assert step_names.index("Verify AWS account") < step_names.index("Discover existing worker")
+    assert step_names.index("Discover existing worker") < step_names.index("Require verified safe termination")
+    assert step_names.index("Require verified safe termination") < step_names.index("Deploy and verify workers")
+    assert (
+        "exit 1"
+        in next(step for step in deploy_job["steps"] if step.get("name") == "Require verified safe termination")["run"]
+    )
+    assert "aws ec2 wait instance-status-ok" in step["run"]
+    assert "describe-instance-information" in step["run"]
+    assert "commits/main" in step["run"]
+    ci_step = next(step for step in deploy_job["steps"] if step.get("name") == "Verify latest main revision and CI")
+    assert "head_sha=$revision" in ci_step["run"]
+    assert '.conclusion == "success"' in ci_step["run"]
 
     auth_workflow = yaml.load(
         (REPOSITORY_ROOT / ".github/workflows/securewise-aws-oidc.yml").read_text(encoding="utf-8"),
@@ -124,6 +139,38 @@ def test_github_deployment_passes_expected_revision_to_ssm():
         step for step in auth_workflow["jobs"]["authenticate"]["steps"] if step.get("name") == "Authenticate to AWS"
     )
     assert auth_step["with"]["aws-region"] == "eu-central-1"
+    assert "allowed-account-ids" not in auth_step["with"]
+
+
+def test_worker_discovery_requires_a_unique_running_instance():
+    instance = {"InstanceId": "i-" + "a" * 17, "State": {"Name": "running"}}
+    response = {"Reservations": [{"Instances": [instance]}]}
+    assert discover_securewise_worker.select_worker(response)[0] == instance["InstanceId"]
+    instance["State"]["Name"] = "stopped"
+    assert discover_securewise_worker.select_worker(response)[0] is None
+    response["Reservations"][0]["Instances"].append(instance)
+    with pytest.raises(ValueError, match="Multiple tagged workers"):
+        discover_securewise_worker.select_worker(response)
+    assert discover_securewise_worker.select_worker({"Reservations": []})[0] is None
+
+
+def test_worker_discovery_never_starts_or_provisions_instances(monkeypatch, tmp_path):
+    seen = []
+
+    def describe(command, **kwargs):
+        seen.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout='{"Reservations": []}', stderr="")
+
+    monkeypatch.setattr(discover_securewise_worker.subprocess, "run", describe)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    monkeypatch.setenv("DEPLOYMENT_EVENT", "workflow_run")
+    assert discover_securewise_worker.main() == 0
+    assert "Name=tag:Project,Values=SecureWise" in seen[0]
+    assert "Name=tag:Environment,Values=production" in seen[0]
+    assert "Name=tag:Name,Values=securewise-prod-worker-01" in seen[0]
+    monkeypatch.setenv("DEPLOYMENT_EVENT", "workflow_dispatch")
+    assert discover_securewise_worker.main() == 1
+    assert all("describe-instances" in command for command in seen)
 
 
 def test_postgresql_concurrency_job_runs_the_unmodified_global_claim_test():
@@ -243,9 +290,11 @@ def _health_report(revision, *, capabilities=(), configuration=None, images=None
         "worker_profile": "standard",
         "docker_available": True,
         "worker_revision": revision,
-        "capabilities": list(set(capabilities) | {"sast", "sca", "secrets", "iac", "api", "dast", "container"}),
+        "capabilities": list(
+            set(capabilities) | {"sast", "sca", "secrets", "iac", "api", "dast", "container", "playwright"}
+        ),
         "isolation_capabilities": (["docker_rootless"]),
-        "runtime_images": images or {"api_request_runner": False, "playwright": False},
+        "runtime_images": images or {"api_request_runner": False, "playwright": True},
         "runtime_configuration": configuration or {"authenticated_api": False, "browser": False},
         "host_egress_proof_fresh": fresh_egress,
     }
@@ -257,7 +306,7 @@ def test_health_validator_requires_one_full_worker_report():
         revision,
         capabilities=["autopentest_authenticated_api"],
         configuration={"authenticated_api": True, "browser": False},
-        images={"api_request_runner": True, "playwright": False},
+        images={"api_request_runner": True, "playwright": True},
     )
     validated = validate_reports(
         ["SECUREWISE_WORKER_HEALTH=" + json.dumps(primary)],
@@ -266,6 +315,10 @@ def test_health_validator_requires_one_full_worker_report():
     )
 
     assert len(validated) == 1
+    primary["runtime_images"]["playwright"] = False
+    with pytest.raises(ValueError, match="browser capability lacks"):
+        validate_reports(["SECUREWISE_WORKER_HEALTH=" + json.dumps(primary)], revision, expected_count=1)
+    primary["runtime_images"]["playwright"] = True
     primary["docker_available"] = False
     with pytest.raises(ValueError, match="rootless Docker"):
         validate_reports(

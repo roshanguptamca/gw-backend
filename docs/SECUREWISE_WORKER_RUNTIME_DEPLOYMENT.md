@@ -1,5 +1,30 @@
 # SecureWise API and browser worker runtime
 
+## Deployment safety status
+
+The draft GitHub workflow discovers instances in `eu-central-1` using all
+three tags: `Project=SecureWise`, `Environment=production`, and
+`Name=securewise-prod-worker-01`. Multiple matching instances fail closed.
+Automatic deployments defer when no running instance is found; manual
+provisioning and starting stopped instances are not yet implemented.
+
+Deployment is deliberately blocked until the existing one-hour termination
+mechanism is inspected and made to drain and verify the global queue before
+termination. A local timer alone cannot prevent an independent AWS role from
+terminating an active instance. Inspect the existing termination role and
+launch template version 5, pin an independently verified version, and
+integrate the actual termination mechanism before removing this block. Spot
+interruptions must retain the existing fail-closed lease recovery. Do not
+launch instances to test this draft.
+
+The deployment role requires `ec2:DescribeInstances`,
+`ec2:DescribeInstanceStatus`, and `ssm:DescribeInstanceInformation` for
+discovery and readiness, in addition to its existing SSM and STS permissions.
+These are candidates, not a confirmed IAM delta: inspect the existing role
+first. Provisioning permissions and their resource/tag conditions cannot be
+determined safely until the verified launch template and lifecycle are
+reviewed.
+
 This deployment integration reuses the existing authenticated API request
 runner and pinned Playwright runner. It does not create workers or cloud
 resources. API/browser capabilities remain unavailable until runtime
