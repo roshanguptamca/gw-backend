@@ -22,6 +22,7 @@ from apps.securewise.models import (
     SecureWiseExecutionLease,
     SecureWiseMembership,
     SecureWiseScan,
+    SecureWiseWorkerLifecycle,
     SecureWiseWorkerRegistration,
     securewise_encryption_key_fingerprint,
 )
@@ -589,6 +590,9 @@ def begin_global_queue_drain(*, timeout_seconds: int, poll_interval: float = 1.0
         raise ValueError("Drain timeout and poll interval must be greater than zero.")
     with transaction.atomic():
         lease, _ = SecureWiseExecutionLease.objects.select_for_update().get_or_create(key="global")
+        lifecycle = SecureWiseWorkerLifecycle.objects.select_for_update().filter(key="global").first()
+        if lifecycle and lifecycle.state not in {"unknown", "running"}:
+            raise ValueError("Worker lifecycle transition prevents a deployment drain.")
         lease.maintenance_mode = True
         lease.save(update_fields=("maintenance_mode",))
         SecureWiseWorkerRegistration.objects.filter(status="online").update(status="draining")
@@ -617,6 +621,9 @@ def global_queue_is_idle() -> bool:
 def resume_global_queue() -> None:
     with transaction.atomic():
         lease, _ = SecureWiseExecutionLease.objects.select_for_update().get_or_create(key="global")
+        lifecycle = SecureWiseWorkerLifecycle.objects.select_for_update().filter(key="global").first()
+        if lifecycle and (lifecycle.state not in {"unknown", "running"} or lifecycle.deployment_token):
+            raise ValueError("Worker lifecycle transition prevents resuming queue claims.")
         if lease.job_id:
             raise ValueError("The global execution lease is occupied; the queue cannot be resumed.")
         if not global_queue_is_idle():

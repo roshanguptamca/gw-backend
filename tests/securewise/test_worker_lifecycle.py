@@ -13,6 +13,7 @@ from apps.securewise.models import (
     SecureWiseWorkerLifecycle,
     SecureWiseWorkerProvisioningRequest,
 )
+from apps.securewise.services.worker import begin_global_queue_drain, resume_global_queue
 from apps.securewise.services.worker_lifecycle import (
     LifecycleBlocked,
     WorkerTerminating,
@@ -146,6 +147,35 @@ def test_database_failure_does_not_authorize_idle_drain(worker, monkeypatch):
         begin_idle_drain(worker.instance_id)
     worker.refresh_from_db()
     assert worker.state == "running"
+
+
+@pytest.mark.parametrize(
+    "state", ["draining", "terminating", "termination_unknown", "terminated", "provisioning", "provisioning_unknown"]
+)
+def test_legacy_queue_resume_cannot_clear_a_lifecycle_fence(worker, state):
+    worker.state = state
+    worker.save(update_fields=("state",))
+    SecureWiseExecutionLease.objects.create(key="global", maintenance_mode=True)
+    with pytest.raises(ValueError, match="lifecycle"):
+        resume_global_queue()
+    assert SecureWiseExecutionLease.objects.get(key="global").maintenance_mode
+
+
+def test_deployment_drain_cannot_take_over_an_idle_drain(worker):
+    token = begin_idle_drain(worker.instance_id)
+    with pytest.raises(ValueError, match="lifecycle"):
+        begin_global_queue_drain(timeout_seconds=1)
+    worker.refresh_from_db()
+    assert worker.transition_token == token
+    assert SecureWiseExecutionLease.objects.get(key="global").maintenance_mode
+
+
+def test_legacy_queue_resume_cannot_clear_a_deployment_fence(worker):
+    begin_deployment(worker.instance_id)
+    SecureWiseExecutionLease.objects.filter(key="global").update(maintenance_mode=True)
+    with pytest.raises(ValueError, match="lifecycle"):
+        resume_global_queue()
+    assert SecureWiseExecutionLease.objects.get(key="global").maintenance_mode
 
 
 @pytest.mark.parametrize(("runtimes_verified", "deployment_lock_held"), [(False, True), (True, False)])
