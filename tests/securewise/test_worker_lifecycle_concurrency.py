@@ -1,0 +1,74 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Barrier
+
+from django.db import close_old_connections, connection, transaction
+from django.utils import timezone
+
+import pytest
+
+from apps.securewise.models import (
+    SecureWiseExecutionLease,
+    SecureWiseOrganization,
+    SecureWiseProject,
+    SecureWiseScan,
+    SecureWiseWorkerLifecycle,
+)
+from apps.securewise.services.worker_lifecycle import LifecycleBlocked, begin_idle_drain, record_submission
+
+pytestmark = [
+    pytest.mark.django_db(transaction=True),
+    pytest.mark.skipif(connection.vendor != "postgresql", reason="Requires PostgreSQL transaction locking"),
+]
+
+
+def test_submission_racing_idle_drain_cannot_leave_queued_work_blocked(django_user_model):
+    user = django_user_model.objects.create_user(username="lifecycle-race")
+    organization = SecureWiseOrganization.objects.create(name="Race", slug="race", owner=user)
+    project = SecureWiseProject.objects.create(name="Race", slug="race", organization=organization, created_by=user)
+    scan = SecureWiseScan.objects.create(
+        organization=organization, project=project, scan_type="sast", status="pending", triggered_by=user
+    )
+    instance_id = "i-" + "a" * 17
+    SecureWiseWorkerLifecycle.objects.create(
+        key="global",
+        state="running",
+        instance_id=instance_id,
+        idle_since=timezone.now() - timedelta(hours=2),
+    )
+    SecureWiseExecutionLease.objects.create(key="global")
+    barrier = Barrier(2, timeout=10)
+
+    def submit():
+        close_old_connections()
+        try:
+            barrier.wait()
+            with transaction.atomic():
+                record_submission()
+                SecureWiseScan.objects.filter(pk=scan.pk).update(status="queued")
+        finally:
+            close_old_connections()
+
+    def drain():
+        close_old_connections()
+        try:
+            barrier.wait()
+            try:
+                begin_idle_drain(instance_id)
+            except LifecycleBlocked:
+                return
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(submit), executor.submit(drain)]
+        for future in futures:
+            future.result(timeout=20)
+
+    scan.refresh_from_db()
+    lifecycle = SecureWiseWorkerLifecycle.objects.get(key="global")
+    lease = SecureWiseExecutionLease.objects.get(key="global")
+    assert scan.status == "queued"
+    assert lifecycle.state == "running"
+    assert lifecycle.idle_since is None
+    assert not lease.maintenance_mode
