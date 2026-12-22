@@ -78,6 +78,7 @@ from .serializers import (
 )
 from .services import github_app, url_security
 from .services.ai_recommendation import generate_ai_fix_suggestion
+from .services.assessment_idempotency import idempotent_assessment
 from .services.github_actions import GitHubActionError, create_github_issue, create_github_pr
 from .services.report import generate_report
 from .services.report_render import render_report_html, render_report_pdf
@@ -1570,6 +1571,7 @@ class ScanViewSet(viewsets.ModelViewSet):
             }
         )
 
+    @idempotent_assessment()
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -1578,6 +1580,7 @@ class ScanViewSet(viewsets.ModelViewSet):
         return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
 
     @action(detail=False, methods=["post"], url_path="public-https-check")
+    @idempotent_assessment(public_check=True)
     @transaction.atomic
     def public_https_check(self, request):
         """Queue a bounded, credential-free public metadata check, not an assessment."""
@@ -1646,6 +1649,7 @@ class ScanViewSet(viewsets.ModelViewSet):
         return Response({"id": str(scan.id), "status": scan.status, "target_url": url}, status=201)
 
     @action(detail=True, methods=["post"])
+    @idempotent_assessment()
     @transaction.atomic
     def start(self, request, pk=None):
         scan = self.get_object()
@@ -1658,6 +1662,7 @@ class ScanViewSet(viewsets.ModelViewSet):
         block_reason = self._url_authorization_block(scan)
         if block_reason:
             return Response({"detail": block_reason, "status": "blocked"}, status=409)
+        record_submission()
         runner_block_reason = self._runner_selection_block(scan)
         if runner_block_reason:
             return Response(
@@ -1667,7 +1672,6 @@ class ScanViewSet(viewsets.ModelViewSet):
                 },
                 status=409,
             )
-        record_submission()
         scan.status = "queued"
         scan.save(update_fields=["status"])
         serializer = self.get_serializer(scan)
@@ -1688,6 +1692,7 @@ class ScanViewSet(viewsets.ModelViewSet):
         return Response({"detail": "Scan cancelled.", "status": "cancelled"})
 
     @action(detail=True, methods=["post"])
+    @idempotent_assessment()
     @transaction.atomic
     def retry(self, request, pk=None):
         """
@@ -1718,6 +1723,7 @@ class ScanViewSet(viewsets.ModelViewSet):
         block_reason = self._url_authorization_block(scan)
         if block_reason:
             return Response({"detail": block_reason, "status": "blocked"}, status=409)
+        record_submission()
         runner_block_reason = self._runner_selection_block(scan)
         if runner_block_reason:
             return Response(
@@ -1727,7 +1733,6 @@ class ScanViewSet(viewsets.ModelViewSet):
                 },
                 status=409,
             )
-        record_submission()
         scan.engine_results.all().delete()
         scan.status = "queued"
         scan.worker_claimed_at = None
@@ -1894,6 +1899,10 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
             .prefetch_related("scope", "test_cases__executions__evidence", "proposals")
         )
 
+    @idempotent_assessment()
+    def create(self, request, *args, **kwargs):
+        return super().create(request, *args, **kwargs)
+
     def perform_create(self, serializer):
         project = serializer.validated_data["project"]
         membership = _membership(self.request.user, project.organization)
@@ -1933,6 +1942,7 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
         return Response({"detail": "AutoPentest session cancelled.", "status": session.status})
 
     @action(detail=True, methods=["post"])
+    @idempotent_assessment()
     @transaction.atomic
     def retry(self, request, pk=None):
         session = self.get_object()
@@ -2009,6 +2019,7 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
         return Response(PentestSessionSerializer(session, context={"request": request}).data, status=202)
 
     @action(detail=True, methods=["post"], url_path="execute-approved")
+    @idempotent_assessment()
     @transaction.atomic
     def execute_approved(self, request, pk=None):
         session = self.get_object()

@@ -797,6 +797,23 @@ class SecureWiseWorkerLifecycle(models.Model):
         ]
 
 
+class SecureWiseAssessmentIdempotency(models.Model):
+    """Records successful assessment submissions without storing their inputs."""
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    scope = models.CharField(max_length=255)
+    key_digest = models.CharField(max_length=64)
+    request_digest = models.CharField(max_length=64)
+    resource_id = models.CharField(max_length=64, blank=True)
+    response_status = models.PositiveSmallIntegerField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=("user", "scope", "key_digest"), name="sw_assessment_idempotency_unique")
+        ]
+
+
 class SecureWiseAssessmentRuntime(models.Model):
     """Fenced process/runtime inventory used to prevent unsafe lease recovery."""
 
