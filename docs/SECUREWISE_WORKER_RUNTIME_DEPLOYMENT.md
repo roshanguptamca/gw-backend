@@ -36,6 +36,14 @@ safe termination schedule exists. The owner reports no currently active
 termination schedules. No approved termination integration is implemented
 in this phase. Do not launch instances to test it.
 
+`scripts/validate_securewise_launch_template.py` can inspect pinned version 5
+without launching an instance. It requires `ec2:DescribeLaunchTemplateVersions`
+and `SECUREWISE_APPROVED_BOOTSTRAP_SHA256`, the lowercase SHA-256 of bootstrap
+content independently reviewed and approved by the operator. It checks the
+reported instance, network, storage, Spot, metadata and tag configuration, and
+does not print user data. The digest is not yet configured or approved, and
+this standalone check is not yet connected to a provisioning workflow.
+
 The deployment role requires `ec2:DescribeInstances`,
 `ec2:DescribeInstanceStatus`, and `ssm:DescribeInstanceInformation` for
 discovery and readiness, in addition to its existing SSM and STS permissions.
