@@ -46,12 +46,27 @@ def validate_reports(lines: list[str], expected_revision: str, expected_count: i
 
         capability_set = set(capabilities)
         isolation_set = set(isolation)
+        if report.get("worker_profile") != "standard":
+            raise ValueError(f"SecureWise worker {index} is not using the unified standard profile.")
+        if report.get("active_worker_count") != 1:
+            raise ValueError(f"SecureWise worker {index} did not verify exactly one active worker process.")
+        if report.get("credential_encryption_compatible") is not True:
+            raise ValueError(f"SecureWise worker {index} credential-encryption compatibility was not verified.")
+        if report.get("docker_available") is not True or "docker_rootless" not in isolation_set:
+            raise ValueError(f"SecureWise worker {index} does not have a verified rootless Docker runtime.")
         if report.get("database_connected") is not True:
             raise ValueError(f"SecureWise worker {index} database connectivity was not verified.")
         if report.get("restricted_auth_table_access") != "verified":
             raise ValueError(f"SecureWise worker {index} database isolation was not verified.")
         if report.get("worker_revision") != expected_revision:
             raise ValueError(f"SecureWise worker {index} revision does not match the deployed commit.")
+        required_capabilities = {"sast", "sca", "secrets", "iac", "api", "dast", "container"}
+        missing_capabilities = sorted(required_capabilities - capability_set)
+        if missing_capabilities:
+            raise ValueError(
+                f"SecureWise worker {index} is missing required defensive capabilities: "
+                f"{', '.join(missing_capabilities)}."
+            )
         heartbeat_age = report.get("heartbeat_age_seconds")
         if type(heartbeat_age) is not int or not 0 <= heartbeat_age <= 45:
             raise ValueError(f"SecureWise worker {index} heartbeat is missing or stale.")
@@ -77,7 +92,7 @@ def validate_reports(lines: list[str], expected_revision: str, expected_count: i
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected-revision", required=True)
-    parser.add_argument("--expected-count", required=True, type=int, choices=(1, 2))
+    parser.add_argument("--expected-count", required=True, type=int, choices=(1,))
     args = parser.parse_args()
 
     try:

@@ -47,10 +47,11 @@ class RuntimeResult:
 class RuntimeEnvironmentManager:
     """Owns the lifecycle of a single auto-started runtime container per scan."""
 
-    def __init__(self):
+    def __init__(self, assessment_job_id: str = ""):
         self._container_name: str | None = None
         self._image_tag: str | None = None
         self._network_name: str | None = None
+        self._assessment_job_id = assessment_job_id
 
     def try_start(self, repo_path: Path, run_plan: ApplicationRunPlan) -> RuntimeResult:
         if not run_plan.requires_runtime:
@@ -125,6 +126,7 @@ class RuntimeEnvironmentManager:
             host_port,
             container_port,
             network_name=network_name,
+            assessment_job_id=self._assessment_job_id,
         )
         self._container_name = container_name
         if not run_ok:

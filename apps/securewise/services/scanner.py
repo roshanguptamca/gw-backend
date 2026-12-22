@@ -27,12 +27,26 @@ class ScannerRunner:
     Orchestrates cloning a repository and running one or more scan engines.
     """
 
-    def run_scan(self, scan_id: str, worker_id: str = "") -> None:
+    def run_scan(
+        self,
+        scan_id: str,
+        worker_id: str = "",
+        fencing_token: str = "",
+        lease_lost=None,
+    ) -> None:
         """Entry point called by the view after saving the scan."""
         from django.utils import timezone
 
         from apps.securewise.models import SecureWiseAuditLog, SecureWiseScan
+        from apps.securewise.services.worker import ExecutionLeaseLost, assert_execution_lease
 
+        def guard_lease():
+            if lease_lost is not None and lease_lost.is_set():
+                raise ExecutionLeaseLost("The assessment execution lease was lost.")
+            if fencing_token:
+                assert_execution_lease(worker_id, "scan", scan_id, fencing_token)
+
+        guard_lease()
         try:
             scan = SecureWiseScan.objects.select_related(
                 "repository", "repository__integration", "project", "organization", "policy"
@@ -43,6 +57,7 @@ class ScannerRunner:
 
         if scan.status == "cancelled":
             return
+        scan._securewise_lease_guard = guard_lease
         from .public_website import execute_public_check, is_public_check
 
         if is_public_check(scan):
@@ -50,6 +65,7 @@ class ScannerRunner:
             return
         scan._securewise_worker_id = worker_id
         claimed_at = scan.worker_claimed_at
+        guard_lease()
         scan.engine_results.all().delete()
         scan.status = "running"
         scan.started_at = timezone.now()
@@ -63,10 +79,12 @@ class ScannerRunner:
                 "started_at": scan.started_at.isoformat(),
             },
         }
+        guard_lease()
         scan.save(update_fields=["status", "started_at", "progress", "scanner_metadata"])
         logger.info("Scan %s claimed by worker %s and started", scan.id, worker_id or "unknown")
 
         # Use the stored FK: the isolated worker cannot SELECT the auth user table.
+        guard_lease()
         SecureWiseAuditLog.objects.create(
             organization=scan.organization,
             user_id=scan.triggered_by_id,
@@ -88,6 +106,7 @@ class ScannerRunner:
         error_msg = ""
 
         try:
+            guard_lease()
             with tempfile.TemporaryDirectory(prefix="sw_scan_") as tmpdir:
                 repo_path = Path(tmpdir) / "repo"
 
@@ -103,12 +122,15 @@ class ScannerRunner:
                 scan.scanner_metadata = {**(scan.scanner_metadata or {}), **engine_meta}
             # tempdir is cleaned up here automatically
 
+        except ExecutionLeaseLost:
+            raise
         except Exception as exc:
             logger.exception("Scan %s failed during execution", scan_id)
             error_msg = redact_secrets(str(exc))[:4000]
 
         # Persist findings — deduplicated by (project, fingerprint) so rescans of
         # unchanged code update the existing issue instead of creating duplicates.
+        guard_lease()
         new_count, recurring_count, reopened_count, new_finding_ids = self._persist_findings(scan, all_findings)
 
         if new_count:
@@ -186,6 +208,7 @@ class ScannerRunner:
         scan.error_message = error_msg
         scan.quality_gate_passed = quality_gate_passed
         scan.progress = 100 if final_status != "cancelled" else scan.progress
+        guard_lease()
         scan.save(
             update_fields=[
                 "status",

@@ -12,8 +12,13 @@ from django.utils import timezone
 import pytest
 
 from apps.securewise.management.commands import securewise_runtime_digest, securewise_worker
-from apps.securewise.models import SecureWiseWorkerRegistration
+from apps.securewise.models import SecureWiseWorkerRegistration, securewise_encryption_key_fingerprint
 from apps.securewise.runtime import worker_images
+
+
+@pytest.fixture(autouse=True)
+def isolate_worker_process_group_mock(monkeypatch):
+    monkeypatch.setattr(securewise_worker, "isolate_worker_process_group", lambda: 1)
 
 
 def test_digest_command_reports_exact_repository_digest(monkeypatch, tmp_path):
@@ -38,6 +43,31 @@ def test_digest_command_exposes_validation_failures(monkeypatch, error):
 def test_worker_command_rejects_nonpositive_poll_interval():
     with pytest.raises(CommandError, match="greater than zero"):
         securewise_worker.Command(stdout=StringIO(), stderr=StringIO()).handle(poll_interval=0)
+
+
+def test_stale_lease_recovery_requires_worker_and_runtime_confirmation(monkeypatch):
+    recovery = Mock(return_value=True)
+    monkeypatch.setattr(securewise_worker, "recover_stale_execution_lease", recovery)
+    command = securewise_worker.Command(stdout=StringIO(), stderr=StringIO())
+    options = {
+        "poll_interval": 2,
+        "check_connectivity": False,
+        "verify_running": False,
+        "expected_revision": "",
+        "recover_stale_lease": True,
+    }
+
+    with pytest.raises(CommandError, match="requires --confirm-worker-stopped"):
+        command.handle(**options, confirm_worker_stopped=False, confirm_runtime_terminated=False)
+
+    with pytest.raises(CommandError, match="requires --confirm-runtime-terminated"):
+        command.handle(**options, confirm_worker_stopped=True, confirm_runtime_terminated=False)
+
+    command.handle(**options, confirm_worker_stopped=True, confirm_runtime_terminated=True)
+    recovery.assert_called_once_with(
+        confirmed_worker_stopped=True,
+        confirmed_runtime_terminated=True,
+    )
 
 
 def test_worker_command_retries_database_connection_without_retrying_a_job(monkeypatch):
@@ -80,6 +110,7 @@ def test_verify_running_reports_revision_and_sanitized_readiness(monkeypatch):
         metrics={
             "worker_profile": "autopentest_api",
             "worker_revision": revision,
+            "encryption_key_fingerprint": securewise_encryption_key_fingerprint(),
             "runtime_images": {"api_request_runner": False, "playwright": True},
             "runtime_configuration": {"authenticated_api": True, "browser": False},
             "docker_available": True,

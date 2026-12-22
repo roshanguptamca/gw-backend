@@ -1,21 +1,24 @@
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 import shutil
 import socket
 import tempfile
 import threading
+import time
 import uuid
 from datetime import timedelta
 from pathlib import Path
 
-from django.db import DatabaseError, close_old_connections
+from django.db import DatabaseError, close_old_connections, transaction
 from django.db.models import Q
 from django.utils import timezone
 
 from apps.securewise.models import (
     PentestSession,
+    SecureWiseExecutionLease,
     SecureWiseMembership,
     SecureWiseScan,
     SecureWiseWorkerRegistration,
@@ -32,6 +35,8 @@ from apps.securewise.services.worker_profile import (
     is_lightweight_worker,
     is_website_passive_worker,
 )
+
+logger = logging.getLogger(__name__)
 
 WORKER_CAPABILITIES = (
     "sast",
@@ -62,6 +67,23 @@ _SCAN_ACTIVE_STATUSES = (
 )
 
 
+class ExecutionLeaseLost(RuntimeError):
+    """Raised when an assessment runner no longer owns its fenced execution lease."""
+
+
+def assert_execution_lease(worker_id: str, job_type: str, job_id: str, fencing_token: str) -> None:
+    if not worker_id or not job_type or not job_id or not fencing_token:
+        raise ExecutionLeaseLost("The assessment execution lease is incomplete.")
+    if not SecureWiseExecutionLease.objects.filter(
+        key="global",
+        worker_id=worker_id,
+        job_type=job_type,
+        job_id=job_id,
+        fencing_token=fencing_token,
+    ).exists():
+        raise ExecutionLeaseLost("The assessment execution lease is no longer owned by this worker.")
+
+
 def register_worker(worker_id: str, *, status: str = "online") -> SecureWiseWorkerRegistration:
     from .runners import discover_runner_capabilities
     from .url_security import url_egress_enforced
@@ -82,6 +104,15 @@ def register_worker(worker_id: str, *, status: str = "online") -> SecureWiseWork
         capabilities.append("url_egress_restricted")
     metrics = worker_resource_metrics()
     metrics.update(discovered.as_dict())
+    metrics.update(
+        {
+            "worker_pid": os.getpid(),
+            "worker_hostname": socket.gethostname(),
+            "worker_container_id": socket.gethostname() if Path("/.dockerenv").exists() else "",
+            "worker_process_start_ticks": _process_start_ticks(os.getpid()),
+            "worker_process_group_id": _process_group_id(os.getpid()),
+        }
+    )
     metrics["encryption_key_fingerprint"] = securewise_encryption_key_fingerprint()
     metrics["provider"] = os.environ.get("SECUREWISE_RUNNER_PROVIDER", "self_hosted")[:40]
     metrics["worker_profile"] = (
@@ -128,6 +159,33 @@ def worker_resource_metrics() -> dict:
     return metrics
 
 
+def _process_start_ticks(pid: int) -> int | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        fields = stat[stat.rfind(")") + 2 :].split()
+        return int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _process_group_id(pid: int) -> int | None:
+    try:
+        return os.getpgid(pid)
+    except OSError:
+        return None
+
+
+def isolate_worker_process_group() -> int:
+    try:
+        os.setpgrp()
+        group_id = os.getpgid(os.getpid())
+    except OSError as exc:
+        raise RuntimeError("The worker could not establish an isolated process group.") from exc
+    if group_id != os.getpid():
+        raise RuntimeError("The worker process group is not isolated.")
+    return group_id
+
+
 def heartbeat_worker(worker_id: str, *, include_offline: bool = False) -> None:
     statuses = ("online", "offline") if include_offline else ("online",)
     registration = SecureWiseWorkerRegistration.objects.filter(
@@ -144,42 +202,6 @@ def heartbeat_worker(worker_id: str, *, include_offline: bool = False) -> None:
 
 def default_worker_id() -> str:
     return f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-
-
-def claim_next_scan() -> str | None:
-    """Claim one queued scan with a compare-and-set update safe for concurrent workers."""
-    now = timezone.now()
-    stale_before = now - STALE_CLAIM_AFTER
-    candidate = (
-        SecureWiseScan.objects.filter(target_url="")
-        .filter(Q(status="queued") | Q(status="worker_claimed", worker_claimed_at__lt=stale_before))
-        .order_by("created_at")
-        .values_list("id", "status")
-        .first()
-    )
-    if candidate is None:
-        return None
-
-    scan_id, old_status = candidate
-    claim_filter = Q(status="queued")
-    if old_status == "worker_claimed":
-        claim_filter = Q(status="worker_claimed", worker_claimed_at__lt=stale_before)
-    claimed = SecureWiseScan.objects.filter(Q(id=scan_id) & claim_filter).update(
-        status="worker_claimed",
-        worker_claimed_at=now,
-    )
-    return str(scan_id) if claimed == 1 else None
-
-
-def process_next_scan() -> str | None:
-    scan_id = claim_next_scan()
-    if scan_id is None:
-        return None
-
-    from apps.securewise.services.scanner import ScannerRunner
-
-    ScannerRunner().run_scan(scan_id)
-    return scan_id
 
 
 def _worker_can_run_url_scan(worker_id: str) -> bool:
@@ -275,124 +297,61 @@ def _experimental_session_allowed(session: PentestSession, metrics: dict) -> boo
     )
 
 
-EXPERIMENTAL_CRASH_MESSAGE = (
-    "The worker stopped responding while running this experimental low-resource assessment (most likely "
-    "out of memory or a crash). It was not retried automatically and no results were produced."
-)
 STALE_EXECUTION_MESSAGE = "Worker lease expired during execution; manual retry is required."
 
 
-def _fail_stale_running_jobs(now, stale_before) -> None:
-    """Fail interrupted executions instead of replaying potentially non-idempotent assessments."""
-    public = Q(scanner_metadata__has_key="public_https_metadata") & Q(scanner_metadata__public_https_metadata=True)
-    SecureWiseScan.objects.filter(
-        status__in=tuple(status for status in _SCAN_ACTIVE_STATUSES if status != "worker_claimed"),
-        worker_claimed_at__lt=stale_before,
-    ).exclude(public).update(
-        status="failed",
-        completed_at=now,
-        worker_claimed_at=None,
-        error_message=STALE_EXECUTION_MESSAGE,
-        updated_at=now,
-    )
-    SecureWiseScan.objects.filter(
-        public,
-        status__in=_SCAN_ACTIVE_STATUSES,
-        worker_claimed_at__lt=stale_before,
-    ).update(
-        status="failed",
-        completed_at=now,
-        worker_claimed_at=None,
-        error_message="Public check worker stopped responding; not retried automatically.",
-        updated_at=now,
-    )
-    if not (is_lightweight_worker() or is_website_passive_worker()):
-        PentestSession.objects.filter(
-            status="running",
-            worker_claimed_at__lt=stale_before,
-            experimental_low_resource=True,
-        ).update(
-            status="failed",
-            completed_at=now,
-            worker_claimed_at=None,
-            error_message=EXPERIMENTAL_CRASH_MESSAGE,
-            updated_at=now,
-        )
-        PentestSession.objects.filter(
-            status="running",
-            worker_claimed_at__lt=stale_before,
-            experimental_low_resource=False,
-        ).update(
-            status="failed",
-            completed_at=now,
-            worker_claimed_at=None,
-            error_message=STALE_EXECUTION_MESSAGE,
-            updated_at=now,
-        )
-
-
 def claim_next_job(worker_id: str = "") -> tuple[str, str] | None:
-    """Claim the oldest queued scan or AutoPentest session."""
+    """Atomically claim the oldest queued job behind the global execution slot."""
     now = timezone.now()
-    stale_before = now - STALE_CLAIM_AFTER
-    _fail_stale_running_jobs(now, stale_before)
-    registration = None
-    if worker_id:
-        registration = SecureWiseWorkerRegistration.objects.filter(worker_id=worker_id, status="online").first()
-        if registration is None or registration.last_seen_at < now - timedelta(seconds=45):
+    with transaction.atomic():
+        lease, _ = SecureWiseExecutionLease.objects.select_for_update().get_or_create(key="global")
+        if lease.job_id or lease.maintenance_mode:
             return None
-        if is_autopentest_api_worker():
-            metrics = registration.metrics if isinstance(registration.metrics, dict) else {}
-            if metrics.get("worker_profile") != "autopentest_api":
-                return None
-        if is_website_passive_worker():
-            metrics = registration.metrics if isinstance(registration.metrics, dict) else {}
-            if metrics.get("worker_profile") != "website_passive":
-                return None
-        if registration.active_job_id:
-            if not registration.active_job_started_at or registration.active_job_started_at < stale_before:
-                SecureWiseWorkerRegistration.objects.filter(
-                    worker_id=worker_id,
-                    active_job_id=registration.active_job_id,
-                    active_job_started_at=registration.active_job_started_at,
-                ).update(active_job_id="", active_job_type="", active_job_started_at=None)
-                registration.refresh_from_db()
-            if registration.active_job_id:
-                active_model = {
-                    "scan": SecureWiseScan,
-                    "pentest": PentestSession,
-                }.get(registration.active_job_type)
-                if active_model is None:
-                    SecureWiseWorkerRegistration.objects.filter(
-                        worker_id=worker_id,
-                        active_job_id=registration.active_job_id,
-                        active_job_type=registration.active_job_type,
-                    ).update(active_job_id="", active_job_type="", active_job_started_at=None)
-                    return None
-            if registration.active_job_id:
-                active_job = active_model.objects.filter(
-                    id=registration.active_job_id,
-                ).first()
-                if (
-                    active_job is None
-                    or active_job.status
-                    not in (
-                        {"worker_claimed"} if registration.active_job_type == "scan" else {"worker_claimed", "running"}
-                    )
-                    or (
-                        active_job.status == "worker_claimed"
-                        and (active_job.worker_claimed_at is None or active_job.worker_claimed_at < stale_before)
-                    )
-                ):
-                    SecureWiseWorkerRegistration.objects.filter(
-                        worker_id=worker_id,
-                        active_job_id=registration.active_job_id,
-                        active_job_type=registration.active_job_type,
-                    ).update(active_job_id="", active_job_type="", active_job_started_at=None)
-                    registration.refresh_from_db()
-            if registration.active_job_id:
-                return None
-    elif is_autopentest_api_worker() or is_website_passive_worker():
+        if not worker_id:
+            return None
+        if (
+            SecureWiseScan.objects.filter(status__in=_SCAN_ACTIVE_STATUSES).exists()
+            or PentestSession.objects.filter(status__in=("worker_claimed", "running")).exists()
+        ):
+            return None
+
+        claimed = _claim_next_job_locked(worker_id, now)
+        if claimed is None:
+            return None
+        job_type, job_id = claimed
+        lease.job_type = job_type
+        lease.job_id = job_id
+        lease.worker_id = worker_id
+        lease.fencing_token = secrets.token_hex(32)
+        lease.acquired_at = now
+        lease.heartbeat_at = now
+        lease.save(
+            update_fields=(
+                "job_type",
+                "job_id",
+                "worker_id",
+                "fencing_token",
+                "acquired_at",
+                "heartbeat_at",
+            )
+        )
+        return claimed
+
+
+def _claim_next_job_locked(worker_id: str, now) -> tuple[str, str] | None:
+    """Claim a queued job while the global execution slot is locked."""
+    registration = SecureWiseWorkerRegistration.objects.filter(worker_id=worker_id, status="online").first()
+    if registration is None or registration.last_seen_at < now - timedelta(seconds=45):
+        return None
+    if is_autopentest_api_worker():
+        metrics = registration.metrics if isinstance(registration.metrics, dict) else {}
+        if metrics.get("worker_profile") != "autopentest_api":
+            return None
+    if is_website_passive_worker():
+        metrics = registration.metrics if isinstance(registration.metrics, dict) else {}
+        if metrics.get("worker_profile") != "website_passive":
+            return None
+    if registration.active_job_id:
         return None
 
     candidates = []
@@ -403,9 +362,7 @@ def claim_next_job(worker_id: str = "") -> tuple[str, str] | None:
             continue
         if is_website_passive_worker() and job_type == "pentest":
             continue
-        eligible = model.objects.filter(
-            Q(status="queued") | (Q(status="worker_claimed") & Q(worker_claimed_at__lt=stale_before))
-        )
+        eligible = model.objects.filter(status="queued")
         if job_type == "scan" and not _worker_can_run_url_scan(worker_id):
             eligible = eligible.filter(target_url="")
         if job_type == "scan":
@@ -454,15 +411,6 @@ def claim_next_job(worker_id: str = "") -> tuple[str, str] | None:
                     continue
                 if worker_id and not _worker_supports_pentest(registration, session):
                     continue
-                if session.experimental_low_resource and candidate[1] != "queued":
-                    # A stale claim means the previous worker died mid-run; never loop a crashing job.
-                    PentestSession.objects.filter(id=session.id, status=candidate[1]).update(
-                        status="failed",
-                        error_message=EXPERIMENTAL_CRASH_MESSAGE,
-                        completed_at=now,
-                        worker_claimed_at=None,
-                    )
-                    continue
             candidates.append((candidate[2], job_type, candidate[0], candidate[1]))
             break
     if not candidates:
@@ -470,29 +418,199 @@ def claim_next_job(worker_id: str = "") -> tuple[str, str] | None:
 
     _, job_type, job_id, old_status = min(candidates)
     model = SecureWiseScan if job_type == "scan" else PentestSession
-    if registration:
-        reserved = SecureWiseWorkerRegistration.objects.filter(worker_id=worker_id, active_job_id="").update(
+    reserved = SecureWiseWorkerRegistration.objects.filter(worker_id=worker_id, active_job_id="").update(
+        active_job_id=str(job_id),
+        active_job_type=job_type,
+        active_job_started_at=now,
+    )
+    if reserved != 1:
+        return None
+    claimed = model.objects.filter(id=job_id, status="queued").update(status="worker_claimed", worker_claimed_at=now)
+    if claimed != 1:
+        SecureWiseWorkerRegistration.objects.filter(
+            worker_id=worker_id,
             active_job_id=str(job_id),
             active_job_type=job_type,
-            active_job_started_at=now,
-        )
-        if reserved != 1:
-            return None
-    claim_filter = Q(status="queued")
-    if old_status != "queued":
-        claim_filter = Q(status="worker_claimed", worker_claimed_at__lt=stale_before)
-    claimed = model.objects.filter(Q(id=job_id) & claim_filter).update(status="worker_claimed", worker_claimed_at=now)
-    if claimed != 1 and registration:
-        release_worker_job(worker_id, str(job_id))
+        ).update(active_job_id="", active_job_type="", active_job_started_at=None)
     return (job_type, str(job_id)) if claimed == 1 else None
 
 
-def release_worker_job(worker_id: str, job_id: str) -> None:
-    SecureWiseWorkerRegistration.objects.filter(worker_id=worker_id, active_job_id=job_id).update(
-        active_job_id="",
-        active_job_type="",
-        active_job_started_at=None,
-    )
+def release_worker_job(worker_id: str, job_id: str, fencing_token: str) -> bool:
+    with transaction.atomic():
+        lease = (
+            SecureWiseExecutionLease.objects.select_for_update()
+            .filter(
+                key="global",
+                worker_id=worker_id,
+                job_id=job_id,
+                fencing_token=fencing_token,
+            )
+            .first()
+        )
+        if lease is None or not _assessment_is_terminal(lease.job_type, job_id):
+            return False
+        registration = SecureWiseWorkerRegistration.objects.select_for_update().filter(worker_id=worker_id).first()
+        if (
+            registration is None
+            or registration.active_job_id != job_id
+            or registration.active_job_type != lease.job_type
+            or not _assessment_runtime_terminated(registration, job_id)
+        ):
+            return False
+        released = SecureWiseExecutionLease.objects.filter(
+            key="global",
+            worker_id=worker_id,
+            job_type=lease.job_type,
+            job_id=job_id,
+            fencing_token=fencing_token,
+        ).update(
+            job_id="",
+            job_type="",
+            worker_id="",
+            fencing_token="",
+            acquired_at=None,
+            heartbeat_at=None,
+        )
+        if released != 1:
+            return False
+        SecureWiseWorkerRegistration.objects.filter(worker_id=worker_id, active_job_id=job_id).update(
+            active_job_id="",
+            active_job_type="",
+            active_job_started_at=None,
+        )
+        return True
+
+
+def recover_stale_execution_lease(
+    *,
+    confirmed_worker_stopped: bool,
+    confirmed_runtime_terminated: bool,
+    now=None,
+) -> bool:
+    """Recover a stale lease only when ownership and runtime termination are verified."""
+    if not confirmed_worker_stopped:
+        raise ValueError("Recovery requires confirmation that all previous worker processes are stopped.")
+    if not confirmed_runtime_terminated:
+        raise ValueError("Recovery requires confirmation that all assessment runtimes have terminated.")
+    now = now or timezone.now()
+    with transaction.atomic():
+        lease = SecureWiseExecutionLease.objects.select_for_update().filter(key="global").first()
+        if lease is None or not lease.job_id:
+            return False
+        if lease.job_type not in {"scan", "pentest"} or not lease.worker_id or not lease.fencing_token:
+            raise ValueError("The global lease is incomplete; administrator intervention is required.")
+        stale_before = now - timedelta(seconds=45)
+        if lease.heartbeat_at is None or lease.heartbeat_at >= stale_before:
+            raise ValueError("The execution lease heartbeat is still fresh; recovery was refused.")
+
+        registration = (
+            SecureWiseWorkerRegistration.objects.select_for_update()
+            .filter(
+                worker_id=lease.worker_id,
+            )
+            .first()
+        )
+        if registration is None:
+            raise ValueError("The lease owner registration is missing; administrator intervention is required.")
+        if registration.last_seen_at >= stale_before:
+            raise ValueError("The lease owner heartbeat is still fresh; recovery was refused.")
+        if registration.active_job_id != lease.job_id or registration.active_job_type != lease.job_type:
+            raise ValueError(
+                "The lease owner does not match the recorded active job; administrator intervention is required."
+            )
+        if not _worker_process_terminated(registration):
+            raise ValueError("The lease owner process is still active; administrator intervention is required.")
+        if SecureWiseWorkerRegistration.objects.filter(
+            status__in=("online", "draining"),
+            last_seen_at__gte=stale_before,
+            active_job_id__gt="",
+        ).exists():
+            raise ValueError("A live worker still reports an active job; the global execution lease was not recovered.")
+
+        model = SecureWiseScan if lease.job_type == "scan" else PentestSession
+        job = model.objects.filter(id=lease.job_id).first()
+        if job is None:
+            raise ValueError("The leased assessment is missing; administrator intervention is required.")
+        active_statuses = _SCAN_ACTIVE_STATUSES if lease.job_type == "scan" else ("worker_claimed", "running")
+        if job.status in active_statuses:
+            if job.worker_claimed_at is None or job.worker_claimed_at >= stale_before:
+                raise ValueError("The assessment execution heartbeat is still fresh; recovery was refused.")
+            if not _assessment_runtime_terminated(registration, lease.job_id):
+                raise ValueError(
+                    "Assessment runtime termination could not be verified; administrator intervention is required."
+                )
+            job.status = "failed"
+            job.completed_at = now
+            job.worker_claimed_at = None
+            job.error_message = STALE_EXECUTION_MESSAGE
+            job.save(update_fields=("status", "completed_at", "worker_claimed_at", "error_message"))
+        elif job.status not in {"completed", "completed_with_warnings", "completed_partial", "cancelled", "failed"}:
+            raise ValueError("The assessment state is not recoverable; administrator intervention is required.")
+        elif not _assessment_runtime_terminated(registration, lease.job_id):
+            raise ValueError(
+                "Assessment runtime termination could not be verified; administrator intervention is required."
+            )
+
+        SecureWiseWorkerRegistration.objects.filter(
+            worker_id=lease.worker_id,
+            active_job_id=lease.job_id,
+        ).update(active_job_id="", active_job_type="", active_job_started_at=None)
+        lease.job_id = ""
+        lease.job_type = ""
+        lease.worker_id = ""
+        lease.fencing_token = ""
+        lease.acquired_at = None
+        lease.heartbeat_at = None
+        lease.save(
+            update_fields=(
+                "job_id",
+                "job_type",
+                "worker_id",
+                "fencing_token",
+                "acquired_at",
+                "heartbeat_at",
+            )
+        )
+        return True
+
+
+def begin_global_queue_drain(*, timeout_seconds: int, poll_interval: float = 1.0) -> None:
+    if timeout_seconds <= 0 or poll_interval <= 0:
+        raise ValueError("Drain timeout and poll interval must be greater than zero.")
+    with transaction.atomic():
+        lease, _ = SecureWiseExecutionLease.objects.select_for_update().get_or_create(key="global")
+        lease.maintenance_mode = True
+        lease.save(update_fields=("maintenance_mode",))
+        SecureWiseWorkerRegistration.objects.filter(status="online").update(status="draining")
+
+    deadline = timezone.now() + timedelta(seconds=timeout_seconds)
+    while timezone.now() < deadline:
+        if global_queue_is_idle():
+            return
+        time.sleep(poll_interval)
+    raise TimeoutError("The assessment queue did not become idle before the drain timeout.")
+
+
+def global_queue_is_idle() -> bool:
+    lease = SecureWiseExecutionLease.objects.filter(key="global").first()
+    if lease is not None and lease.job_id:
+        return False
+    if SecureWiseScan.objects.filter(status__in=_SCAN_ACTIVE_STATUSES).exists():
+        return False
+    if PentestSession.objects.filter(status__in=("worker_claimed", "running")).exists():
+        return False
+    return not SecureWiseWorkerRegistration.objects.filter(active_job_id__gt="").exists()
+
+
+def resume_global_queue() -> None:
+    with transaction.atomic():
+        lease, _ = SecureWiseExecutionLease.objects.select_for_update().get_or_create(key="global")
+        if lease.job_id:
+            raise ValueError("The global execution lease is occupied; the queue cannot be resumed.")
+        if not global_queue_is_idle():
+            raise ValueError("Active assessment state remains; the queue cannot be resumed.")
+        lease.maintenance_mode = False
+        lease.save(update_fields=("maintenance_mode",))
 
 
 def process_next_job(worker_id: str = "") -> tuple[str, str] | None:
@@ -500,42 +618,189 @@ def process_next_job(worker_id: str = "") -> tuple[str, str] | None:
     if claimed is None:
         return None
     job_type, job_id = claimed
+    fencing_token = (
+        SecureWiseExecutionLease.objects.filter(
+            key="global",
+            worker_id=worker_id,
+            job_id=job_id,
+        )
+        .values_list("fencing_token", flat=True)
+        .first()
+    )
+    if not fencing_token:
+        return None
     stop_heartbeat = threading.Event()
+    lease_lost = threading.Event()
     heartbeat = threading.Thread(
         target=_refresh_job_lease,
-        args=(stop_heartbeat, job_type, job_id, worker_id),
+        args=(stop_heartbeat, job_type, job_id, worker_id, fencing_token, lease_lost),
         daemon=True,
     )
     heartbeat.start()
     try:
-        if job_type == "scan":
-            from apps.securewise.services.scanner import ScannerRunner
+        assert_execution_lease(worker_id, job_type, job_id, fencing_token)
+        from apps.securewise.runtime.assessment_runtime import assessment_runtime_context
 
-            ScannerRunner().run_scan(job_id, worker_id=worker_id)
-        else:
-            from apps.securewise.services.autopentest import PentestRunner
+        with assessment_runtime_context(
+            job_type=job_type,
+            job_id=job_id,
+            worker_id=worker_id,
+            execution_lease_id="global",
+            fencing_token=fencing_token,
+        ):
+            if job_type == "scan":
+                from apps.securewise.services.scanner import ScannerRunner
 
-            PentestRunner().run_session(job_id)
+                ScannerRunner().run_scan(
+                    job_id,
+                    worker_id=worker_id,
+                    fencing_token=fencing_token,
+                    lease_lost=lease_lost,
+                )
+            else:
+                from apps.securewise.services.autopentest import PentestRunner
+
+                PentestRunner().run_session(
+                    job_id,
+                    worker_id=worker_id,
+                    fencing_token=fencing_token,
+                    lease_lost=lease_lost,
+                )
         return claimed
     finally:
         stop_heartbeat.set()
         heartbeat.join(timeout=WORKER_HEARTBEAT_SECONDS + 1)
-        if worker_id:
-            release_worker_job(worker_id, job_id)
+        if lease_lost.is_set() or not release_worker_job(worker_id, job_id, fencing_token):
+            SecureWiseWorkerRegistration.objects.filter(worker_id=worker_id).update(status="draining")
+            logger.error(
+                "Retaining the global execution lease for assessment %s because completion or runtime termination "
+                "was not verified.",
+                job_id,
+            )
 
 
-def _refresh_job_lease(stop: threading.Event, job_type: str, job_id: str, worker_id: str) -> None:
+def _refresh_job_lease(
+    stop: threading.Event,
+    job_type: str,
+    job_id: str,
+    worker_id: str,
+    fencing_token: str,
+    lease_lost: threading.Event | None = None,
+) -> None:
     model = SecureWiseScan if job_type == "scan" else PentestSession
     active_statuses = _SCAN_ACTIVE_STATUSES if job_type == "scan" else ("worker_claimed", "running")
     while not stop.wait(WORKER_HEARTBEAT_SECONDS):
         close_old_connections()
         now = timezone.now()
         try:
-            model.objects.filter(id=job_id, status__in=active_statuses).update(worker_claimed_at=now)
-            if worker_id:
-                SecureWiseWorkerRegistration.objects.filter(worker_id=worker_id, active_job_id=job_id).update(
+            with transaction.atomic():
+                renewed = SecureWiseExecutionLease.objects.filter(
+                    key="global",
+                    worker_id=worker_id,
+                    job_type=job_type,
+                    job_id=job_id,
+                    fencing_token=fencing_token,
+                ).update(heartbeat_at=now)
+                if renewed != 1:
+                    if lease_lost is not None:
+                        lease_lost.set()
+                    return
+                model.objects.filter(id=job_id, status__in=active_statuses).update(worker_claimed_at=now)
+                SecureWiseWorkerRegistration.objects.filter(
+                    worker_id=worker_id,
+                    active_job_id=job_id,
+                    active_job_type=job_type,
+                ).update(
                     last_seen_at=now,
                     active_job_started_at=now,
                 )
         except DatabaseError:
             close_old_connections()
+            if lease_lost is not None:
+                lease_lost.set()
+            return
+
+
+def _assessment_runtime_terminated(registration, job_id: str) -> bool:
+    from apps.securewise.models import SecureWiseAssessmentRuntime
+    from apps.securewise.runtime.assessment_runtime import process_group_is_terminated
+
+    runtimes = SecureWiseAssessmentRuntime.objects.filter(job_id=job_id)
+    for runtime in runtimes:
+        if (
+            not runtime.job_type
+            or not runtime.worker_id
+            or runtime.execution_lease_id != "global"
+            or not runtime.fencing_token
+        ):
+            return False
+        if runtime.runtime_type == "docker_build" and runtime.status in {"starting", "running", "unknown"}:
+            return False
+        if runtime.status != "completed" and runtime.process_group_id is None:
+            return False
+        if runtime.process_group_id is not None and not process_group_is_terminated(runtime.process_group_id):
+            return False
+
+    metrics = registration.metrics if isinstance(registration.metrics, dict) else {}
+    if metrics.get("docker_available") is not True:
+        if set(registration.capabilities or ()) & {
+            "docker_daemon",
+            "docker_runtime",
+            "playwright",
+            "autopentest_authenticated_api",
+        }:
+            return False
+        return True
+    from apps.securewise.runtime.docker_runner import running_securewise_assessment_containers
+
+    running_containers = running_securewise_assessment_containers(job_id)
+    return running_containers == []
+
+
+def _assessment_is_terminal(job_type: str, job_id: str) -> bool:
+    model = SecureWiseScan if job_type == "scan" else PentestSession
+    terminal_statuses = (
+        {"completed", "completed_with_warnings", "completed_partial", "cancelled", "failed"}
+        if job_type == "scan"
+        else {"completed", "completed_with_warnings", "cancelled", "failed"}
+    )
+    return model.objects.filter(id=job_id, status__in=terminal_statuses).exists()
+
+
+def _worker_process_terminated(registration) -> bool:
+    metrics = registration.metrics if isinstance(registration.metrics, dict) else {}
+    pid = metrics.get("worker_pid")
+    host = metrics.get("worker_hostname")
+    if type(pid) is not int or pid <= 0 or not isinstance(host, str) or not host:
+        return False
+    expected_start = metrics.get("worker_process_start_ticks")
+    if host == socket.gethostname():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            process_terminated = True
+        except PermissionError:
+            return False
+        except OSError:
+            return False
+        else:
+            actual_start = _process_start_ticks(pid)
+            if actual_start is None or expected_start is None:
+                return False
+            process_terminated = actual_start != expected_start
+        if not process_terminated:
+            return False
+        group_id = metrics.get("worker_process_group_id")
+        if type(group_id) is not int:
+            return False
+        from apps.securewise.runtime.assessment_runtime import process_group_is_terminated
+
+        return process_group_is_terminated(group_id)
+
+    container_id = metrics.get("worker_container_id")
+    if not isinstance(container_id, str) or not container_id:
+        return False
+    from apps.securewise.runtime.docker_runner import docker_container_running
+
+    running = docker_container_running(container_id)
+    return running is False

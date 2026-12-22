@@ -23,6 +23,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
+from ..runtime.docker_runner import ZAP_DOCKER_IMAGE
 from .base import BaseScanner, ScannerFinding, ScannerResult
 from .parsers.zap_parser import parse_zap_json
 
@@ -31,7 +32,6 @@ logger = logging.getLogger(__name__)
 _TIMEOUT = 8
 _ZAP_TIMEOUT = 180
 _ZAP_MAX_MINUTES = "1"
-_ZAP_DOCKER_IMAGE = "ghcr.io/zaproxy/zaproxy@sha256:7aaa659b0d43078febd82e29bad112285c370727e86ab8340444220e17d9f0d2"
 _ZAP_REPORT_NAME = "zap-report.json"
 
 
@@ -112,6 +112,7 @@ class DastScanner(BaseScanner):
                 target_url,
                 network_name=metadata.get("dast_docker_network", ""),
                 docker_target_url=metadata.get("dast_docker_target_url", ""),
+                assessment_job_id=scan_id,
             )
             if result is not None:
                 return result
@@ -207,6 +208,7 @@ class DastScanner(BaseScanner):
         *,
         network_name: str = "",
         docker_target_url: str = "",
+        assessment_job_id: str,
     ) -> ScannerResult | None:
         with tempfile.TemporaryDirectory(prefix="securewise-zap-") as tmp:
             tmp_path = Path(tmp)
@@ -230,11 +232,14 @@ class DastScanner(BaseScanner):
                 "-v",
                 f"{tmp_path}:/zap/wrk:rw",
             ]
+            from apps.securewise.runtime.assessment_runtime import docker_assessment_labels
+
+            command.extend(docker_assessment_labels(assessment_job_id))
             if network_name:
                 command.extend(["--network", network_name])
             else:
                 command.extend(["--add-host", "host.docker.internal:host-gateway"])
-            command.extend([_ZAP_DOCKER_IMAGE, *self._zap_command(zap_target_url)])
+            command.extend([ZAP_DOCKER_IMAGE, *self._zap_command(zap_target_url)])
             return self._run_zap_command(command, tmp_path, target_url, runner="docker-zap-baseline")
 
     def _zap_command(self, target_url: str) -> list[str]:

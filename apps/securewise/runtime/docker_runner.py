@@ -29,6 +29,7 @@ _RUN_STARTUP_TIMEOUT = 5
 _STOP_TIMEOUT = 15
 _HEALTH_PROBE_IMAGE = "python:3.11-slim"
 API_REQUEST_RUNNER_IMAGE = "python:3.11-slim"
+ZAP_DOCKER_IMAGE = "ghcr.io/zaproxy/zaproxy@sha256:7aaa659b0d43078febd82e29bad112285c370727e86ab8340444220e17d9f0d2"
 _ISOLATED_BUILD_MEMORY_LIMIT = "2g"
 _ISOLATED_BUILD_CPU_LIMIT = "2.0"
 # Experimental low-resource worker: smaller caps so one job cannot exhaust the host.
@@ -229,6 +230,64 @@ def is_docker_image_available(image_tag: str) -> bool:
     return result.returncode == 0
 
 
+def running_securewise_assessment_containers(job_id: str) -> list[str] | None:
+    """Return active SecureWise assessment containers, or None if Docker cannot be verified."""
+    available, _ = is_docker_daemon_available()
+    if not available:
+        return None
+    filters = [
+        f"label=com.securewise.job-id={job_id}",
+        "label=com.securewise.assessment=true",
+        "name=securewise-runtime-",
+        "name=securewise-api-request-",
+        "name=securewise-playwright-",
+        "name=securewise-zap-",
+        f"ancestor={ZAP_DOCKER_IMAGE}",
+    ]
+    running: set[str] = set()
+    try:
+        for item in filters:
+            result = subprocess.run(
+                ["docker", "ps", "-q", "--filter", item],
+                capture_output=True,
+                timeout=_DOCKER_AVAILABILITY_TIMEOUT,
+                text=True,
+                check=False,
+            )
+            if result.returncode != 0:
+                return None
+            running.update(line.strip() for line in result.stdout.splitlines() if line.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return sorted(running)
+
+
+def docker_container_running(container_id: str) -> bool | None:
+    """Return whether a worker container is running, or None if Docker cannot verify it."""
+    available, _ = is_docker_daemon_available()
+    if not available:
+        return None
+    try:
+        result = subprocess.run(
+            ["docker", "inspect", "--format", "{{.State.Running}}", container_id],
+            capture_output=True,
+            timeout=_DOCKER_AVAILABILITY_TIMEOUT,
+            text=True,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 0:
+        if result.stdout.strip().lower() == "true":
+            return True
+        if result.stdout.strip().lower() == "false":
+            return False
+        return None
+    if "no such object" in (result.stderr or "").lower():
+        return False
+    return None
+
+
 def build_dockerfile_command(dockerfile_shell_command: str) -> list[str]:
     """Split a plain-text start command into a Docker CMD-friendly shell form."""
     return ["sh", "-c", dockerfile_shell_command]
@@ -264,8 +323,10 @@ def generate_dockerfile_content(
 
 def build_image(context_path: Path, dockerfile_path: Path, tag: str) -> tuple[bool, str]:
     command = ["docker", "build", "--quiet"]
+    from apps.securewise.runtime.assessment_runtime import docker_assessment_labels
     from apps.securewise.services.worker_profile import experimental_limits_active, is_autopentest_api_worker
 
+    command.extend(docker_assessment_labels())
     if is_autopentest_api_worker():
         experimental = experimental_limits_active()
         command.extend(
@@ -394,6 +455,7 @@ def run_container(
     container_port: int,
     env_vars: dict[str, str] | None = None,
     network_name: str = "",
+    assessment_job_id: str = "",
 ) -> tuple[bool, str, str]:
     """
     Start a container in the background.
@@ -427,6 +489,9 @@ def run_container(
         "-p",
         f"127.0.0.1:{host_port}:{container_port}",
     ]
+    from apps.securewise.runtime.assessment_runtime import docker_assessment_labels
+
+    cmd.extend(docker_assessment_labels(assessment_job_id))
     if network_name:
         cmd.extend(["--network", network_name, "--network-alias", container_name])
     else:

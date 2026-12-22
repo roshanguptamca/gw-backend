@@ -1,18 +1,30 @@
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from types import SimpleNamespace
 
 from django.utils import timezone
 
 import pytest
 
 from apps.securewise.models import (
+    SecureWiseAssessmentRuntime,
+    SecureWiseExecutionLease,
     SecureWiseMembership,
     SecureWiseOrganization,
     SecureWiseProject,
     SecureWiseScan,
     SecureWiseWorkerRegistration,
 )
+from apps.securewise.runtime import docker_runner
+from apps.securewise.runtime.assessment_runtime import assessment_runtime_context, docker_assessment_labels
 from apps.securewise.services import url_security
 from apps.securewise.services.runners import (
     discover_runner_capabilities,
@@ -20,7 +32,15 @@ from apps.securewise.services.runners import (
     select_runner,
     worker_supports_scan,
 )
-from apps.securewise.services.worker import claim_next_job, heartbeat_worker, release_worker_job
+from apps.securewise.services.worker import (
+    begin_global_queue_drain,
+    claim_next_job,
+    global_queue_is_idle,
+    heartbeat_worker,
+    recover_stale_execution_lease,
+    release_worker_job,
+    resume_global_queue,
+)
 
 pytestmark = pytest.mark.django_db
 
@@ -126,9 +146,510 @@ def test_worker_slot_allows_only_one_active_job(queued_scan):
     assert registration.active_job_id == str(queued_scan.id)
     assert claim_next_job("single-slot") is None
 
-    release_worker_job("single-slot", str(queued_scan.id))
+    queued_scan.status = "completed"
+    queued_scan.save(update_fields=("status",))
+    lease = SecureWiseExecutionLease.objects.get(key="global")
+    assert release_worker_job("single-slot", str(queued_scan.id), lease.fencing_token)
     registration.refresh_from_db()
     assert registration.active_job_id == ""
+
+
+def test_global_queue_slot_serializes_different_workers(queued_scan):
+    next_scan = SecureWiseScan.objects.create(
+        organization=queued_scan.organization,
+        project=queued_scan.project,
+        scan_type="sast",
+        status="queued",
+        triggered_by=queued_scan.triggered_by,
+    )
+    first_worker = SecureWiseWorkerRegistration.objects.create(
+        worker_id="global-slot-first",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="online",
+        last_seen_at=timezone.now(),
+    )
+    second_worker = SecureWiseWorkerRegistration.objects.create(
+        worker_id="global-slot-second",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="online",
+        last_seen_at=timezone.now(),
+    )
+
+    first_claim = claim_next_job(first_worker.worker_id)
+    assert first_claim == ("scan", str(queued_scan.id))
+    lease = SecureWiseExecutionLease.objects.get(key="global")
+    assert lease.job_id == str(queued_scan.id)
+    assert lease.worker_id == first_worker.worker_id
+    assert len(lease.fencing_token) == 64
+    assert claim_next_job(second_worker.worker_id) is None
+
+    queued_scan.status = "completed"
+    queued_scan.save(update_fields=("status",))
+    assert release_worker_job(first_worker.worker_id, str(queued_scan.id), lease.fencing_token)
+
+    assert claim_next_job(second_worker.worker_id) == ("scan", str(next_scan.id))
+
+
+@pytest.mark.django_db(transaction=True)
+def test_two_workers_starting_together_claim_at_most_one_assessment(queued_scan):
+    next_scan = SecureWiseScan.objects.create(
+        organization=queued_scan.organization,
+        project=queued_scan.project,
+        scan_type="sast",
+        status="queued",
+        triggered_by=queued_scan.triggered_by,
+    )
+    workers = [
+        SecureWiseWorkerRegistration.objects.create(
+            worker_id=f"simultaneous-{index}",
+            capabilities=["sast"],
+            metrics={"architecture": "amd64"},
+            status="online",
+            last_seen_at=timezone.now(),
+        )
+        for index in range(2)
+    ]
+    start = threading.Barrier(2)
+
+    def claim(worker_id):
+        from django.db import OperationalError, close_old_connections
+
+        close_old_connections()
+        start.wait()
+        for attempt in range(4):
+            try:
+                result = claim_next_job(worker_id)
+                break
+            except OperationalError:
+                close_old_connections()
+                if attempt == 3:
+                    raise
+                time.sleep(0.01)
+        close_old_connections()
+        return result
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(claim, [worker.worker_id for worker in workers]))
+
+    assert sum(result is not None for result in results) == 1
+    assert SecureWiseExecutionLease.objects.get(key="global").job_id in {
+        str(queued_scan.id),
+        str(next_scan.id),
+    }
+
+
+def test_expired_heartbeat_does_not_recover_while_runtime_is_active(queued_scan, monkeypatch):
+    stale_at = timezone.now() - timedelta(minutes=5)
+    queued_scan.status = "running_sast"
+    queued_scan.worker_claimed_at = stale_at
+    queued_scan.save(update_fields=("status", "worker_claimed_at"))
+    SecureWiseExecutionLease.objects.create(
+        key="global",
+        job_id=str(queued_scan.id),
+        job_type="scan",
+        worker_id="runtime-owner",
+        fencing_token="a" * 64,
+        acquired_at=stale_at,
+        heartbeat_at=stale_at,
+    )
+    registration = SecureWiseWorkerRegistration.objects.create(
+        worker_id="runtime-owner",
+        capabilities=["sast", "docker_runtime"],
+        metrics={"docker_available": True, "worker_pid": 123},
+        status="offline",
+        last_seen_at=stale_at,
+        active_job_id=str(queued_scan.id),
+        active_job_type="scan",
+        active_job_started_at=stale_at,
+    )
+    monkeypatch.setattr("apps.securewise.services.worker._worker_process_terminated", lambda owner: True)
+    monkeypatch.setattr("apps.securewise.services.worker._assessment_runtime_terminated", lambda owner, job: False)
+
+    with pytest.raises(ValueError, match="runtime termination could not be verified"):
+        recover_stale_execution_lease(
+            confirmed_worker_stopped=True,
+            confirmed_runtime_terminated=True,
+        )
+
+    queued_scan.refresh_from_db()
+    assert queued_scan.status == "running_sast"
+    assert SecureWiseExecutionLease.objects.get(key="global").worker_id == registration.worker_id
+
+
+def test_surviving_zap_container_blocks_stale_lease_recovery(queued_scan, monkeypatch):
+    from apps.securewise.runtime import docker_runner
+
+    stale_at = timezone.now() - timedelta(minutes=5)
+    queued_scan.status = "running_dast"
+    queued_scan.worker_claimed_at = stale_at
+    queued_scan.save(update_fields=("status", "worker_claimed_at"))
+    SecureWiseExecutionLease.objects.create(
+        key="global",
+        job_id=str(queued_scan.id),
+        job_type="scan",
+        worker_id="zap-owner",
+        fencing_token="c" * 64,
+        acquired_at=stale_at,
+        heartbeat_at=stale_at,
+    )
+    SecureWiseWorkerRegistration.objects.create(
+        worker_id="zap-owner",
+        capabilities=["dast", "docker_runtime"],
+        metrics={"docker_available": True, "worker_pid": 123},
+        status="offline",
+        last_seen_at=stale_at,
+        active_job_id=str(queued_scan.id),
+        active_job_type="scan",
+        active_job_started_at=stale_at,
+    )
+    monkeypatch.setattr("apps.securewise.services.worker._worker_process_terminated", lambda owner: True)
+    monkeypatch.setattr(docker_runner, "is_docker_daemon_available", lambda: (True, ""))
+
+    def docker_ps(command, **_kwargs):
+        matching_label = f"label=com.securewise.job-id={queued_scan.id}"
+        output = "zap-container-id" if matching_label in command else ""
+        return SimpleNamespace(returncode=0, stdout=output, stderr="")
+
+    monkeypatch.setattr(docker_runner.subprocess, "run", docker_ps)
+
+    with pytest.raises(ValueError, match="runtime termination could not be verified"):
+        recover_stale_execution_lease(
+            confirmed_worker_stopped=True,
+            confirmed_runtime_terminated=True,
+        )
+
+    assert SecureWiseExecutionLease.objects.get(key="global").job_id == str(queued_scan.id)
+
+
+def test_recovery_refuses_a_worker_that_is_still_running(queued_scan, monkeypatch):
+    stale_at = timezone.now() - timedelta(minutes=5)
+    queued_scan.status = "running_sast"
+    queued_scan.worker_claimed_at = stale_at
+    queued_scan.save(update_fields=("status", "worker_claimed_at"))
+    SecureWiseExecutionLease.objects.create(
+        key="global",
+        job_id=str(queued_scan.id),
+        job_type="scan",
+        worker_id="live-owner",
+        fencing_token="b" * 64,
+        acquired_at=stale_at,
+        heartbeat_at=stale_at,
+    )
+    SecureWiseWorkerRegistration.objects.create(
+        worker_id="live-owner",
+        capabilities=["sast"],
+        metrics={"worker_pid": 123},
+        status="offline",
+        last_seen_at=stale_at,
+        active_job_id=str(queued_scan.id),
+        active_job_type="scan",
+        active_job_started_at=stale_at,
+    )
+    monkeypatch.setattr("apps.securewise.services.worker._worker_process_terminated", lambda owner: False)
+
+    with pytest.raises(ValueError, match="owner process is still active"):
+        recover_stale_execution_lease(
+            confirmed_worker_stopped=True,
+            confirmed_runtime_terminated=True,
+        )
+
+    assert SecureWiseExecutionLease.objects.get(key="global").job_id == str(queued_scan.id)
+
+
+def test_worker_termination_check_distinguishes_dead_reused_and_live_pids(monkeypatch):
+    from apps.securewise.runtime import assessment_runtime
+    from apps.securewise.services import worker
+
+    registration = SimpleNamespace(
+        metrics={
+            "worker_pid": 123,
+            "worker_hostname": "worker-host",
+            "worker_process_start_ticks": 10,
+            "worker_process_group_id": 456,
+            "worker_container_id": "",
+        }
+    )
+    monkeypatch.setattr(worker.socket, "gethostname", lambda: "worker-host")
+    monkeypatch.setattr(worker.os, "kill", lambda pid, signal: None)
+    monkeypatch.setattr(worker, "_process_start_ticks", lambda pid: 11)
+    monkeypatch.setattr(assessment_runtime, "process_group_is_terminated", lambda group_id: True)
+    assert worker._worker_process_terminated(registration) is True
+
+    monkeypatch.setattr(worker, "_process_start_ticks", lambda pid: 10)
+    assert worker._worker_process_terminated(registration) is False
+
+    def missing_process(pid, signal):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(worker.os, "kill", missing_process)
+    assert worker._worker_process_terminated(registration) is True
+
+
+def test_global_queue_drain_blocks_claims_until_explicit_resume(queued_scan):
+    worker = SecureWiseWorkerRegistration.objects.create(
+        worker_id="maintenance-worker",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="online",
+        last_seen_at=timezone.now(),
+    )
+    begin_global_queue_drain(timeout_seconds=2, poll_interval=0.01)
+
+    lease = SecureWiseExecutionLease.objects.get(key="global")
+    worker.refresh_from_db()
+    assert lease.maintenance_mode is True
+    assert worker.status == "draining"
+    assert global_queue_is_idle()
+    assert claim_next_job(worker.worker_id) is None
+
+    resume_global_queue()
+    lease.refresh_from_db()
+    assert lease.maintenance_mode is False
+
+
+def test_assessment_runtime_container_is_labeled_for_recovery(monkeypatch):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stdout="container-id", stderr="")
+
+    monkeypatch.setattr(docker_runner.subprocess, "run", run)
+    started, _container, _error = docker_runner.run_container(
+        "fixture:latest",
+        9000,
+        3000,
+        assessment_job_id="fixture-job-id",
+    )
+
+    assert started
+    command = calls[0]
+    assert command[command.index("--label") + 1] == "com.securewise.assessment=true"
+    assert "com.securewise.job-id=fixture-job-id" in command
+    assert "--memory" in command and "--cap-drop" in command
+
+
+def test_subprocesses_are_registered_with_worker_lease_and_fencing_token(queued_scan):
+    worker = SecureWiseWorkerRegistration.objects.create(
+        worker_id="tracked-process-worker",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="online",
+        last_seen_at=timezone.now(),
+    )
+    assert claim_next_job(worker.worker_id) == ("scan", str(queued_scan.id))
+    fencing_token = SecureWiseExecutionLease.objects.get(key="global").fencing_token
+
+    with assessment_runtime_context(
+        job_type="scan",
+        job_id=str(queued_scan.id),
+        worker_id=worker.worker_id,
+        execution_lease_id="global",
+        fencing_token=fencing_token,
+    ):
+        labels = docker_assessment_labels(str(queued_scan.id))
+        result = subprocess.run(
+            [sys.executable, "-c", "print('fixture')"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+
+    runtime = SecureWiseAssessmentRuntime.objects.get(job_id=str(queued_scan.id))
+    assert result.stdout.strip() == "fixture"
+    assert runtime.worker_id == worker.worker_id
+    assert runtime.execution_lease_id == "global"
+    assert runtime.fencing_token == fencing_token
+    assert runtime.process_group_id == runtime.pid
+    assert runtime.status in {"running", "completed"}
+    assert "com.securewise.job-id=" + str(queued_scan.id) in labels
+    assert "com.securewise.worker-id=" + worker.worker_id in labels
+    assert "com.securewise.execution-lease-id=global" in labels
+    assert "com.securewise.fencing-token=" + fencing_token in labels
+
+
+def test_surviving_scanner_child_process_blocks_stale_lease_recovery(queued_scan, monkeypatch):
+    stale_at = timezone.now() - timedelta(minutes=5)
+    queued_scan.status = "running_sast"
+    queued_scan.worker_claimed_at = stale_at
+    queued_scan.save(update_fields=("status", "worker_claimed_at"))
+    SecureWiseExecutionLease.objects.create(
+        key="global",
+        job_id=str(queued_scan.id),
+        job_type="scan",
+        worker_id="child-process-owner",
+        fencing_token="d" * 64,
+        acquired_at=stale_at,
+        heartbeat_at=stale_at,
+    )
+    registration = SecureWiseWorkerRegistration.objects.create(
+        worker_id="child-process-owner",
+        capabilities=["sast"],
+        metrics={"docker_available": False},
+        status="offline",
+        last_seen_at=stale_at,
+        active_job_id=str(queued_scan.id),
+        active_job_type="scan",
+        active_job_started_at=stale_at,
+    )
+    monkeypatch.setattr("apps.securewise.services.worker._worker_process_terminated", lambda owner: True)
+    process = None
+    try:
+        with assessment_runtime_context(
+            job_type="scan",
+            job_id=str(queued_scan.id),
+            worker_id=registration.worker_id,
+            execution_lease_id="global",
+            fencing_token="d" * 64,
+        ):
+            process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+        runtime = SecureWiseAssessmentRuntime.objects.get(job_id=str(queued_scan.id))
+        assert runtime.process_group_id == process.pid
+
+        with pytest.raises(ValueError, match="runtime termination could not be verified"):
+            recover_stale_execution_lease(
+                confirmed_worker_stopped=True,
+                confirmed_runtime_terminated=True,
+            )
+        assert SecureWiseExecutionLease.objects.get(key="global").job_id == str(queued_scan.id)
+    finally:
+        if process is not None and process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=5)
+
+
+def test_incomplete_docker_build_record_fails_closed(queued_scan, monkeypatch):
+    SecureWiseAssessmentRuntime.objects.create(
+        job_type="scan",
+        job_id=str(queued_scan.id),
+        worker_id="unknown-build-worker",
+        execution_lease_id="global",
+        fencing_token="e" * 64,
+        runtime_type="docker_build",
+        runtime_name="docker",
+        status="unknown",
+    )
+    registration = SecureWiseWorkerRegistration.objects.create(
+        worker_id="unknown-build-worker",
+        capabilities=["sast"],
+        metrics={"docker_available": False},
+        status="offline",
+        last_seen_at=timezone.now() - timedelta(minutes=5),
+        active_job_id=str(queued_scan.id),
+        active_job_type="scan",
+        active_job_started_at=timezone.now() - timedelta(minutes=5),
+    )
+    monkeypatch.setattr(docker_runner, "is_docker_daemon_available", lambda: (False, "unavailable"))
+
+    from apps.securewise.services.worker import _assessment_runtime_terminated
+
+    assert _assessment_runtime_terminated(registration, str(queued_scan.id)) is False
+
+
+def test_container_recovery_matches_pinned_zap_image(monkeypatch):
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(docker_runner, "is_docker_daemon_available", lambda: (True, ""))
+    monkeypatch.setattr(docker_runner.subprocess, "run", fake_run)
+
+    assert docker_runner.running_securewise_assessment_containers("assessment-1") == []
+    assert ["docker", "ps", "-q", "--filter", f"ancestor={docker_runner.ZAP_DOCKER_IMAGE}"] in commands
+
+
+def test_global_queue_lease_requires_verified_stale_recovery(queued_scan, monkeypatch):
+    stale_at = timezone.now() - timedelta(minutes=35)
+    queued_scan.status = "running_sast"
+    queued_scan.worker_claimed_at = stale_at
+    queued_scan.save(update_fields=("status", "worker_claimed_at"))
+    SecureWiseExecutionLease.objects.create(
+        key="global",
+        job_id=str(queued_scan.id),
+        job_type="scan",
+        worker_id="stale-global-worker",
+        fencing_token="a" * 64,
+        acquired_at=stale_at,
+        heartbeat_at=stale_at,
+    )
+    SecureWiseWorkerRegistration.objects.create(
+        worker_id="stale-global-worker",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="offline",
+        last_seen_at=stale_at,
+        active_job_id=str(queued_scan.id),
+        active_job_type="scan",
+        active_job_started_at=stale_at,
+    )
+    replacement = SecureWiseWorkerRegistration.objects.create(
+        worker_id="global-slot-replacement",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="online",
+        last_seen_at=timezone.now(),
+    )
+    other_active_worker = SecureWiseWorkerRegistration.objects.create(
+        worker_id="other-active-worker",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="online",
+        last_seen_at=timezone.now(),
+        active_job_id="other-job",
+        active_job_type="scan",
+        active_job_started_at=timezone.now(),
+    )
+
+    assert claim_next_job(replacement.worker_id) is None
+    queued_scan.refresh_from_db()
+    assert queued_scan.status == "running_sast"
+    assert SecureWiseExecutionLease.objects.get(key="global").job_id == str(queued_scan.id)
+
+    monkeypatch.setattr("apps.securewise.services.worker._worker_process_terminated", lambda registration: True)
+    monkeypatch.setattr(
+        "apps.securewise.services.worker._assessment_runtime_terminated", lambda registration, job_id: True
+    )
+    with pytest.raises(ValueError, match="live worker still reports an active job"):
+        recover_stale_execution_lease(
+            confirmed_worker_stopped=True,
+            confirmed_runtime_terminated=True,
+        )
+    other_active_worker.status = "offline"
+    other_active_worker.save(update_fields=("status",))
+    assert recover_stale_execution_lease(
+        confirmed_worker_stopped=True,
+        confirmed_runtime_terminated=True,
+    )
+    lease = SecureWiseExecutionLease.objects.get(key="global")
+    assert lease.job_id == ""
+    assert claim_next_job(replacement.worker_id) is None
+
+
+def test_stale_worker_fencing_token_cannot_release_current_job(queued_scan):
+    worker = SecureWiseWorkerRegistration.objects.create(
+        worker_id="fenced-release-worker",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="online",
+        last_seen_at=timezone.now(),
+    )
+    assert claim_next_job(worker.worker_id) == ("scan", str(queued_scan.id))
+    lease = SecureWiseExecutionLease.objects.get(key="global")
+    release_worker_job(worker.worker_id, str(queued_scan.id), "0" * 64)
+
+    lease.refresh_from_db()
+    assert lease.job_id == str(queued_scan.id)
+
+    queued_scan.status = "completed"
+    queued_scan.save(update_fields=("status",))
+    assert release_worker_job(worker.worker_id, str(queued_scan.id), lease.fencing_token)
+    lease.refresh_from_db()
+    assert lease.job_id == ""
 
 
 def test_worker_heartbeat_preserves_discovered_capabilities(monkeypatch):
@@ -159,7 +680,7 @@ def test_worker_heartbeat_preserves_discovered_capabilities(monkeypatch):
     assert registration.last_seen_at > timezone.now() - timedelta(seconds=5)
 
 
-def test_stale_worker_lease_is_recovered(queued_scan):
+def test_stale_worker_claim_is_not_replayed_automatically(queued_scan):
     stale_at = timezone.now() - timedelta(minutes=35)
     queued_scan.status = "worker_claimed"
     queued_scan.worker_claimed_at = stale_at
@@ -175,7 +696,9 @@ def test_stale_worker_lease_is_recovered(queued_scan):
         active_job_started_at=stale_at,
     )
 
-    assert claim_next_job("restarted-worker") == ("scan", str(queued_scan.id))
+    assert claim_next_job("restarted-worker") is None
+    queued_scan.refresh_from_db()
+    assert queued_scan.status == "worker_claimed"
 
 
 def test_stale_running_scan_fails_without_automatic_replay(queued_scan):
@@ -193,8 +716,8 @@ def test_stale_running_scan_fails_without_automatic_replay(queued_scan):
     assert claim_next_job("replacement-worker") is None
 
     queued_scan.refresh_from_db()
-    assert queued_scan.status == "failed"
-    assert queued_scan.error_message == "Worker lease expired during execution; manual retry is required."
+    assert queued_scan.status == "running_sast"
+    assert queued_scan.error_message == ""
 
 
 def test_same_worker_does_not_duplicate_a_recently_claimed_job(queued_scan):

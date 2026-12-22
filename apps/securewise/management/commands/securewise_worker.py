@@ -4,6 +4,7 @@ import json
 import os
 import random
 import re
+import secrets
 import socket
 import time
 import uuid
@@ -14,8 +15,18 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import DatabaseError, close_old_connections, connection
 from django.utils import timezone
 
-from apps.securewise.models import SecureWiseWorkerRegistration
-from apps.securewise.services.worker import default_worker_id, heartbeat_worker, process_next_job, register_worker
+from apps.securewise.models import SecureWiseWorkerRegistration, securewise_encryption_key_fingerprint
+from apps.securewise.services.worker import (
+    begin_global_queue_drain,
+    default_worker_id,
+    global_queue_is_idle,
+    heartbeat_worker,
+    isolate_worker_process_group,
+    process_next_job,
+    recover_stale_execution_lease,
+    register_worker,
+    resume_global_queue,
+)
 
 _MAX_DATABASE_RETRIES = 5
 _MAX_DATABASE_RETRY_DELAY = 30
@@ -50,6 +61,29 @@ class Command(BaseCommand):
             default="",
             help="Require a deployed worker to report this full Git commit SHA (valid with --verify-running).",
         )
+        parser.add_argument(
+            "--recover-stale-lease",
+            action="store_true",
+            help="Recover the global queue slot after all previous worker processes are confirmed stopped.",
+        )
+        parser.add_argument(
+            "--confirm-worker-stopped",
+            action="store_true",
+            help="Required acknowledgement for --recover-stale-lease.",
+        )
+        parser.add_argument(
+            "--confirm-runtime-terminated",
+            action="store_true",
+            help="Required acknowledgement that the assessment runtime has terminated.",
+        )
+        parser.add_argument(
+            "--drain",
+            action="store_true",
+            help="Block new queue claims and wait for the active assessment to finish.",
+        )
+        parser.add_argument("--drain-timeout", type=int, default=300)
+        parser.add_argument("--resume-queue", action="store_true", help="Resume claims after an idle check.")
+        parser.add_argument("--verify-idle", action="store_true", help="Fail unless the global queue is idle.")
 
     def handle(self, *args, **options):
         poll_interval = options["poll_interval"]
@@ -63,19 +97,61 @@ class Command(BaseCommand):
             raise CommandError("--verify-running and --check-connectivity cannot be used together")
         if expected_revision and (not verify_running or not re.fullmatch(r"[0-9a-f]{40}", expected_revision)):
             raise CommandError("--expected-revision requires --verify-running and a full commit SHA")
+        if options.get("recover_stale_lease", False):
+            if not options.get("confirm_worker_stopped", False):
+                raise CommandError("--recover-stale-lease requires --confirm-worker-stopped")
+            if not options.get("confirm_runtime_terminated", False):
+                raise CommandError("--recover-stale-lease requires --confirm-runtime-terminated")
+            if verify_running or check_connectivity or expected_revision:
+                raise CommandError("--recover-stale-lease cannot be combined with worker verification options")
+            try:
+                recovered = recover_stale_execution_lease(
+                    confirmed_worker_stopped=True,
+                    confirmed_runtime_terminated=True,
+                )
+            except ValueError as exc:
+                raise CommandError(str(exc)) from exc
+            self.stdout.write(
+                "Recovered stale global queue lease." if recovered else "No stale global queue lease required recovery."
+            )
+            return
+        if options.get("confirm_worker_stopped", False) or options.get("confirm_runtime_terminated", False):
+            raise CommandError("Recovery confirmations are valid only with --recover-stale-lease")
+        queue_actions = [
+            options.get("drain", False),
+            options.get("resume_queue", False),
+            options.get("verify_idle", False),
+        ]
+        if sum(queue_actions) > 1:
+            raise CommandError("--drain, --resume-queue, and --verify-idle are mutually exclusive")
+        if options.get("drain", False):
+            try:
+                begin_global_queue_drain(timeout_seconds=options.get("drain_timeout", 300))
+            except (TimeoutError, ValueError) as exc:
+                raise CommandError(str(exc)) from exc
+            self.stdout.write("Global assessment queue drained and remains in maintenance mode.")
+            return
+        if options.get("resume_queue", False):
+            try:
+                resume_global_queue()
+            except ValueError as exc:
+                raise CommandError(str(exc)) from exc
+            self.stdout.write("Global assessment queue resumed.")
+            return
+        if options.get("verify_idle", False):
+            if not global_queue_is_idle():
+                raise CommandError("The global assessment queue is not idle.")
+            self.stdout.write("Global assessment queue is idle.")
+            return
         if verify_running:
             self._verify_running_worker(expected_revision)
             return
 
-        from apps.securewise.services.worker_profile import (
-            autopentest_api_worker_configured,
-            browser_worker_configured,
-            is_autopentest_api_worker,
-        )
+        from apps.securewise.services.worker_profile import autopentest_api_worker_configured, browser_worker_configured
 
         if (
             options.get("prepare_runtime_images", False)
-            or (is_autopentest_api_worker() and autopentest_api_worker_configured())
+            or autopentest_api_worker_configured()
             or browser_worker_configured()
         ):
             from apps.securewise.runtime.worker_images import (
@@ -96,6 +172,11 @@ class Command(BaseCommand):
                 worker_id = f"{socket.gethostname()[:120]}-{profile[:40]}-connectivity-probe"
         else:
             worker_id = options["worker_id"] or default_worker_id()
+        if not check_connectivity:
+            try:
+                isolate_worker_process_group()
+            except RuntimeError as exc:
+                raise CommandError(str(exc)) from exc
         registration = register_worker(worker_id, status="offline" if check_connectivity else "online")
         capabilities = ", ".join(registration.capabilities) or "none"
         if check_connectivity:
@@ -170,6 +251,18 @@ class Command(BaseCommand):
                 raise CommandError("No fresh worker registration reports the expected deployed revision.")
             raise CommandError("No fresh worker registration was found for this host.")
 
+        selected_metrics = selected.metrics if isinstance(selected.metrics, dict) else {}
+        reported_fingerprint = selected_metrics.get("encryption_key_fingerprint")
+        try:
+            encryption_compatible = isinstance(reported_fingerprint, str) and secrets.compare_digest(
+                reported_fingerprint,
+                securewise_encryption_key_fingerprint(),
+            )
+        except (TypeError, ValueError):
+            encryption_compatible = False
+        if not encryption_compatible:
+            raise CommandError("Worker credential-encryption compatibility could not be verified.")
+
         self._validate_running_worker_runtime(selected, live_runtime, live_egress_proof_fresh)
         self._write_health_report(
             selected,
@@ -177,6 +270,8 @@ class Command(BaseCommand):
             restricted_auth_table_access=restricted_auth_table_access,
             jobs_claimed=0,
             heartbeat_age_seconds=max(0, int((now - selected.last_seen_at).total_seconds())),
+            active_worker_count=registrations.count(),
+            credential_encryption_compatible=True,
             live_runtime=live_runtime,
             live_egress_proof_fresh=live_egress_proof_fresh,
         )
@@ -218,6 +313,8 @@ class Command(BaseCommand):
         database_connected: bool,
         jobs_claimed: int,
         heartbeat_age_seconds: int = 0,
+        active_worker_count: int | None = None,
+        credential_encryption_compatible: bool | None = None,
         restricted_auth_table_access: str = "not_checked",
         live_runtime: dict[str, bool] | None = None,
         live_egress_proof_fresh: bool | None = None,
@@ -245,6 +342,8 @@ class Command(BaseCommand):
             "database_connected": database_connected,
             "restricted_auth_table_access": restricted_auth_table_access,
             "heartbeat_age_seconds": heartbeat_age_seconds,
+            "active_worker_count": active_worker_count,
+            "credential_encryption_compatible": credential_encryption_compatible,
             "jobs_claimed": jobs_claimed,
             "worker_profile": metrics.get("worker_profile", "unknown"),
             "worker_revision": metrics.get("worker_revision", "unknown"),
