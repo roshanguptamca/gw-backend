@@ -51,9 +51,9 @@ use. Provisioning, scheduling, and role-passing permissions and their
 resource/tag conditions cannot be determined safely until the launch
 template's worker bootstrap and termination flow are reviewed.
 
-The version-controlled SSM document uses quiet Docker builds so the final
-health report is not displaced by build progress in the bounded SSM command
-output. Review and promote that document version before relying on this
+The version-controlled SSM document uses quiet Docker builds to reduce the
+chance that build progress displaces the health report in the bounded SSM
+command output. Review and promote that document version before relying on this
 workflow; changing the GitHub workflow does not update the AWS SSM document.
 
 This deployment integration reuses the existing authenticated API request
