@@ -77,6 +77,7 @@ def test_approved_template_and_bootstrap_are_accepted(version):
         ("ImageId", "ami-unapproved"),
         ("InstanceType", "t3.micro"),
         ("UserData", base64.b64encode(b"unreviewed").decode()),
+        ("UserData", "\N{SNOWMAN}"),
         ("MetadataOptions", {"HttpTokens": "optional", "HttpEndpoint": "enabled", "HttpPutResponseHopLimit": 1}),
         ("IamInstanceProfile", {"Name": "unapproved"}),
         ("NetworkInterfaces", []),

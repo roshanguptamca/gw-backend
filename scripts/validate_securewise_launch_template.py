@@ -99,7 +99,10 @@ def validate_launch_template(response, approved_bootstrap_sha256):
             and all(tag_values.get(key) == value for key, value in REQUIRED_TAGS.items()),
             "Worker tags do not match.",
         )
-        bootstrap = base64.b64decode(data["UserData"], validate=True)
+        try:
+            bootstrap = base64.b64decode(data["UserData"], validate=True)
+        except ValueError as exc:
+            raise TemplateValidationError("Launch template bootstrap encoding is invalid.") from exc
         _require(
             bool(bootstrap) and hashlib.sha256(bootstrap).hexdigest() == approved_bootstrap_sha256,
             "Worker bootstrap is not the independently approved content.",
