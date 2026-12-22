@@ -89,6 +89,7 @@ from .services.repository import (
     validate_url_format,
 )
 from .services.worker import _SCAN_ACTIVE_STATUSES
+from .services.worker_lifecycle import record_submission
 
 logger = logging.getLogger(__name__)
 
@@ -1620,6 +1621,7 @@ class ScanViewSet(viewsets.ModelViewSet):
             or checks.filter(status__in=("queued", *_SCAN_ACTIVE_STATUSES)).count() >= 10
         ):
             return Response({"detail": "Public check quota reached. Try again later."}, status=429)
+        record_submission()
         scan = SecureWiseScan.objects.create(
             organization=project.organization,
             project=project,
@@ -1665,6 +1667,7 @@ class ScanViewSet(viewsets.ModelViewSet):
                 },
                 status=409,
             )
+        record_submission()
         scan.status = "queued"
         scan.save(update_fields=["status"])
         serializer = self.get_serializer(scan)
@@ -1724,6 +1727,7 @@ class ScanViewSet(viewsets.ModelViewSet):
                 },
                 status=409,
             )
+        record_submission()
         scan.engine_results.all().delete()
         scan.status = "queued"
         scan.worker_claimed_at = None
@@ -1963,6 +1967,7 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_409_CONFLICT,
             )
 
+        record_submission()
         if session.mode == "security_planning":
             session.proposals.all().delete()
             session.security_inventory = {}
@@ -2004,6 +2009,7 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
         return Response(PentestSessionSerializer(session, context={"request": request}).data, status=202)
 
     @action(detail=True, methods=["post"], url_path="execute-approved")
+    @transaction.atomic
     def execute_approved(self, request, pk=None):
         session = self.get_object()
         membership = _membership(request.user, session.organization)
@@ -2016,6 +2022,7 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
         approved = session.proposals.filter(approval_status="approved", executable=True)
         if not approved.exists():
             return Response({"detail": "Approve at least one supported proposal before execution."}, status=400)
+        record_submission()
         session.mode = "approved_tests"
         session.status = "queued"
         session.progress = 0

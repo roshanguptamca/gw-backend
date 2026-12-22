@@ -777,6 +777,26 @@ class SecureWiseExecutionLease(models.Model):
         ]
 
 
+class SecureWiseWorkerLifecycle(models.Model):
+    """Persistent control-plane state for the single EC2 worker."""
+
+    key = models.CharField(max_length=20, primary_key=True, default="global")
+    state = models.CharField(max_length=24, default="unknown")
+    instance_id = models.CharField(max_length=32, blank=True)
+    idle_since = models.DateTimeField(null=True, blank=True)
+    transition_token = models.CharField(max_length=64, blank=True)
+    deployment_token = models.CharField(max_length=64, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(key="global"),
+                name="sw_worker_lifecycle_global_singleton",
+            )
+        ]
+
+
 class SecureWiseAssessmentRuntime(models.Model):
     """Fenced process/runtime inventory used to prevent unsafe lease recovery."""
 

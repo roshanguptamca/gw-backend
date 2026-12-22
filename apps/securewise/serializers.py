@@ -3,6 +3,7 @@ import json
 import re
 
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.utils.text import slugify
 
 from rest_framework import serializers
@@ -30,6 +31,7 @@ from .models import (
     SecureWiseTestingAuthorization,
 )
 from .runtime.logs import redact_secrets, tail_lines
+from .services.worker_lifecycle import record_submission
 
 User = get_user_model()
 
@@ -1085,11 +1087,13 @@ class PentestSessionSerializer(serializers.ModelSerializer):
             "not_retested": not_retested,
         }
 
+    @transaction.atomic
     def create(self, validated_data):
         scopes = validated_data.pop("scope")
         auth_config = validated_data.pop("auth_config", {})
         retest_of = validated_data.pop("retest_of", None)
         project = validated_data["project"]
+        record_submission()
         session = PentestSession.objects.create(
             organization=project.organization,
             status="queued",
