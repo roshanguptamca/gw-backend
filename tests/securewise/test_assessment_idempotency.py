@@ -1,3 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+from django.db import close_old_connections, connection
 from django.utils import timezone
 
 import pytest
@@ -122,3 +126,34 @@ def test_termination_rejects_submission_with_retry_after_without_consuming_key(a
     repeated = client.post(url, {}, format="json", **headers)
     assert accepted.status_code == repeated.status_code == 200
     assert accepted.data["id"] == repeated.data["id"]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.skipif(connection.vendor != "postgresql", reason="Requires PostgreSQL transaction locking")
+def test_concurrent_submissions_with_same_key_create_one_scan(assessment_context):
+    _, user, _, project, repository = assessment_context
+    payload = {"project": str(project.id), "repository": str(repository.id), "scan_type": "sast"}
+    barrier = Barrier(2, timeout=10)
+
+    def submit():
+        close_old_connections()
+        try:
+            client = APIClient()
+            client.force_authenticate(user=user)
+            barrier.wait()
+            response = client.post(
+                "/api/securewise/scans/",
+                payload,
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="assessment-concurrent-key-123456",
+            )
+            return response.status_code, response.data["id"]
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _: submit(), range(2)))
+    assert results[0] == results[1]
+    assert results[0][0] == 201
+    assert SecureWiseScan.objects.count() == 1
+    assert SecureWiseAssessmentIdempotency.objects.count() == 1

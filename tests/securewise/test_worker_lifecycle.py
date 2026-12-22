@@ -80,13 +80,21 @@ def test_submission_cancels_fenced_idle_drain(worker):
 
 
 def test_committed_termination_rejects_new_work(worker):
-    token = begin_idle_drain(worker.instance_id)
-    commit_idle_termination(worker.instance_id, token, runtimes_verified=True, deployment_lock_held=True)
+    begin_idle_drain(worker.instance_id)
+    SecureWiseWorkerLifecycle.objects.filter(pk=worker.pk).update(state="terminating")
     with pytest.raises(WorkerTerminating), transaction.atomic():
         record_submission()
     worker.refresh_from_db()
     assert worker.state == "terminating"
     assert SecureWiseExecutionLease.objects.get(key="global").maintenance_mode
+
+
+def test_caller_assertions_cannot_authorize_termination(worker):
+    token = begin_idle_drain(worker.instance_id)
+    with pytest.raises(LifecycleBlocked, match="not implemented"):
+        commit_idle_termination(worker.instance_id, token, runtimes_verified=True, deployment_lock_held=True)
+    worker.refresh_from_db()
+    assert worker.state == "draining"
 
 
 def test_queued_work_prevents_idle_drain(worker, queued_scan):
@@ -108,17 +116,15 @@ def test_queued_work_before_commit_prevents_termination(worker, queued_scan):
     assert worker.state == "draining"
 
 
-def test_database_failure_does_not_authorize_termination(worker, monkeypatch):
-    token = begin_idle_drain(worker.instance_id)
-
+def test_database_failure_does_not_authorize_idle_drain(worker, monkeypatch):
     def failed(*args, **kwargs):
         raise DatabaseError("database unavailable")
 
     monkeypatch.setattr("apps.securewise.services.worker_lifecycle._has_work", failed)
     with pytest.raises(DatabaseError):
-        commit_idle_termination(worker.instance_id, token, runtimes_verified=True, deployment_lock_held=True)
+        begin_idle_drain(worker.instance_id)
     worker.refresh_from_db()
-    assert worker.state == "draining"
+    assert worker.state == "running"
 
 
 @pytest.mark.parametrize(("runtimes_verified", "deployment_lock_held"), [(False, True), (True, False)])

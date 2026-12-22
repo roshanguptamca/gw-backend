@@ -117,22 +117,8 @@ def begin_idle_drain(instance_id: str) -> str:
 def commit_idle_termination(
     instance_id: str, token: str, *, runtimes_verified: bool, deployment_lock_held: bool
 ) -> None:
-    """Commit a fenced shutdown only after independent host checks succeed."""
-    with transaction.atomic():
-        lease, lifecycle = _lock_state()
-        if (
-            lifecycle.state != "draining"
-            or lifecycle.instance_id != instance_id
-            or not token
-            or not secrets.compare_digest(lifecycle.transition_token, token)
-            or not lease.maintenance_mode
-            or not runtimes_verified
-            or not deployment_lock_held
-            or _has_work(lease, lifecycle)
-        ):
-            raise LifecycleBlocked("Shutdown preconditions could not be verified.")
-        lifecycle.state = "terminating"
-        lifecycle.save(update_fields=("state", "updated_at"))
+    """Remain fail closed until host verification and lock ownership are enforced."""
+    raise LifecycleBlocked("Verified host termination coordination is not implemented.")
 
 
 def begin_deployment(instance_id: str) -> str:
