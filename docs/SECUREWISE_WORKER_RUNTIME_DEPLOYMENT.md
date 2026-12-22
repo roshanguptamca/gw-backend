@@ -56,6 +56,18 @@ shutting down and record a verified termination without releasing an
 assessment lease; it leaves maintenance mode enabled. These functions are not
 yet connected to dispatch, provisioning, scheduled checks or termination.
 
+The draft exposes `POST /api/securewise/internal/worker-lifecycle/` for the
+production deployment workflow. It accepts a GitHub Actions OIDC token with
+audience `https://api.guidewisey.com/securewise-worker-lifecycle`, issued for
+repository ID `1150020639`, the `securewise-worker-deployment.yml` workflow
+on `refs/heads/main`, and the `Production` environment. Each token is
+single-use; a fresh token is required for every request. Deployment operations
+also require their original run ID, attempt and returned fencing token.
+Responses contain fencing tokens and must not be logged. The API currently
+supports status and deployment fencing only; the deployment workflow does not
+yet use it, and it does not authorize provisioning or termination. It requires
+migration `0025_securewiselifecycleapi` before use.
+
 The deployment role requires `ec2:DescribeInstances`,
 `ec2:DescribeInstanceStatus`, and `ssm:DescribeInstanceInformation` for
 discovery and readiness, in addition to its existing SSM and STS permissions.

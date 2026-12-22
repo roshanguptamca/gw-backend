@@ -3,6 +3,7 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from .application_views import ApplicationTargetActionView, ApplicationTargetView, TestingAuthorizationView
+from .lifecycle_views import WorkerLifecycleWorkflowView
 from .views import (
     AuditLogViewSet,
     DashboardSummaryView,
@@ -44,6 +45,7 @@ router.register("audit-logs", AuditLogViewSet, basename="sw-audit-logs")
 
 urlpatterns = [
     path("", include(router.urls)),
+    path("internal/worker-lifecycle/", WorkerLifecycleWorkflowView.as_view(), name="sw-worker-lifecycle-workflow"),
     path("github-app/connect/", GitHubAppConnectView.as_view(), name="sw-github-app-connect"),
     path("github-app/callback/", GitHubAppCallbackView.as_view(), name="sw-github-app-callback"),
     path("github-app/installations/", GitHubAppInstallationView.as_view(), name="sw-github-app-installations"),

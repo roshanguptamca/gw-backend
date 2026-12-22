@@ -816,6 +816,27 @@ class SecureWiseWorkerProvisioningRequest(models.Model):
         ]
 
 
+class SecureWiseLifecycleOIDCUse(models.Model):
+    """Single-use GitHub Actions identity token identifier."""
+
+    digest = models.CharField(max_length=64, primary_key=True)
+    expires_at = models.DateTimeField(db_index=True)
+
+
+class SecureWiseLifecycleOperation(models.Model):
+    """Persist the workflow owner and fence for a lifecycle operation."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    kind = models.CharField(max_length=24)
+    state = models.CharField(max_length=24)
+    instance_id = models.CharField(max_length=32)
+    workflow_run_id = models.CharField(max_length=32)
+    workflow_run_attempt = models.CharField(max_length=16)
+    fencing_token = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
 class SecureWiseAssessmentIdempotency(models.Model):
     """Records successful assessment submissions without storing their inputs."""
 

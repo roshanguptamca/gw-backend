@@ -3,10 +3,13 @@ from datetime import timedelta
 from threading import Barrier
 
 from django.db import close_old_connections, connection, transaction
+from django.urls import reverse
 from django.utils import timezone
 
 import pytest
+from rest_framework.test import APIClient
 
+from apps.securewise import lifecycle_views
 from apps.securewise.models import (
     SecureWiseExecutionLease,
     SecureWiseOrganization,
@@ -15,6 +18,7 @@ from apps.securewise.models import (
     SecureWiseWorkerLifecycle,
     SecureWiseWorkerProvisioningRequest,
 )
+from apps.securewise.services.lifecycle_identity import WorkflowIdentity
 from apps.securewise.services.worker_lifecycle import (
     LifecycleBlocked,
     begin_idle_drain,
@@ -116,3 +120,42 @@ def test_concurrent_queue_submissions_share_one_provisioning_request(django_user
 
     assert SecureWiseScan.objects.filter(status="queued").count() == 2
     assert SecureWiseWorkerProvisioningRequest.objects.count() == 1
+
+
+@pytest.mark.parametrize("same_token", [True, False])
+def test_concurrent_workflow_deployments_are_fenced(monkeypatch, same_token):
+    instance_id = "i-" + "a" * 17
+    SecureWiseExecutionLease.objects.create(key="global")
+    SecureWiseWorkerLifecycle.objects.create(key="global", instance_id=instance_id, state="running")
+    monkeypatch.setattr(
+        lifecycle_views,
+        "verify_workflow_token",
+        lambda token: WorkflowIdentity(
+            jti=token,
+            expires_at=timezone.now() + timedelta(minutes=5),
+            run_id="101",
+            run_attempt="1",
+        ),
+    )
+    barrier = Barrier(2, timeout=10)
+
+    def begin(token):
+        close_old_connections()
+        try:
+            barrier.wait()
+            return (
+                APIClient()
+                .post(
+                    reverse("sw-worker-lifecycle-workflow"),
+                    {"action": "begin_deployment", "instance_id": instance_id},
+                    format="json",
+                    HTTP_AUTHORIZATION=f"Bearer {token}",
+                )
+                .status_code
+            )
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(begin, "token-1"), executor.submit(begin, "token-1" if same_token else "token-2")]
+        assert sorted(future.result(timeout=20) for future in futures) == [200, 409]
