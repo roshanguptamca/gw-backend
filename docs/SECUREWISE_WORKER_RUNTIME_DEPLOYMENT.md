@@ -43,6 +43,10 @@ content independently reviewed and approved by the operator. It checks the
 reported instance, network, storage, Spot, metadata and tag configuration, and
 does not print user data. The digest is not yet configured or approved, and
 this standalone check is not yet connected to a provisioning workflow.
+The incremental read-only permission is specified in
+`deploy/aws/iam/SecureWiseLifecycleTemplateRead.proposed.json`. It does not
+grant launching, termination, scheduling, or role passing and is not a
+complete Phase 2 IAM policy.
 
 The draft `worker_ec2_inventory` service checks the AWS account, region,
 worker tags, all inventory pages and an explicitly recorded instance ID.
