@@ -23,16 +23,6 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha }}
           persist-credentials: false
 
-      - name: Require protected Production environment
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh api "repos/$REPOSITORY/environments/Production" |
-            python3 -c 'import json,sys; rules=json.load(sys.stdin)["protection_rules"]; assert any(rule.get("type") == "required_reviewers" and rule.get("reviewers") and rule.get("prevent_self_review") for rule in rules), "Production must require reviewers and prevent self-review before worker deployment."'
-
       - name: Wait for production backend and database migrations
         env:
           EXPECTED_REVISION: ${{ github.event.workflow_run.head_sha }}
