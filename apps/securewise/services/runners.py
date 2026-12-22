@@ -254,6 +254,9 @@ def discover_runner_capabilities(*, runner_type: str = "linux_worker") -> Runner
     }
     available_memory_bytes = _available_worker_memory_bytes()
     cpu_count = _available_worker_cpu_count()
+    runtime_sized = (
+        available_memory_bytes >= _AUTOPENTEST_API_MIN_MEMORY_BYTES and cpu_count >= _AUTOPENTEST_API_MIN_CPUS
+    )
     architecture = platform.machine().lower()
     if architecture in {"aarch64", "arm64"}:
         architecture = "arm64"
@@ -294,12 +297,30 @@ def discover_runner_capabilities(*, runner_type: str = "linux_worker") -> Runner
                 resource_tier = "insufficient"
     else:
         capabilities = list(WORKER_CAPABILITIES)
-        if rootless_docker and runtime_configuration["authenticated_api"] and runtime_images["api_request_runner"]:
-            capabilities.append("autopentest_authenticated_api")
+        if (
+            rootless_docker
+            and runtime_configuration["authenticated_api"]
+            and runtime_images["api_request_runner"]
+            and architecture in {"amd64", "arm64"}
+        ):
+            if runtime_sized:
+                capabilities.append("autopentest_authenticated_api")
+                resource_tier = "recommended"
+            else:
+                resource_tier = "insufficient"
     if docker_available and not autopentest_api:
         capabilities.append("docker_daemon")
-        if rootless_docker and runtime_configuration["browser"] and runtime_images["playwright"]:
-            capabilities.append("playwright")
+        if (
+            rootless_docker
+            and runtime_configuration["browser"]
+            and runtime_images["playwright"]
+            and architecture in {"amd64", "arm64"}
+        ):
+            if runtime_sized:
+                capabilities.append("playwright")
+                resource_tier = "recommended"
+            else:
+                resource_tier = "insufficient"
         capabilities.append("zap_baseline_docker")
     if not restricted_profile and shutil.which("zap-baseline.py"):
         capabilities.append("zap_baseline_cli")

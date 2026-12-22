@@ -52,6 +52,7 @@ mainSteps:
             trap - ERR
             set +e
             timeout 120s systemctl stop securewise-website-worker securewise-worker
+            timeout 120s systemctl disable securewise-website-worker
             docker tag "$old" securewise-worker:local
             if [[ -n "$old_revision" ]]; then
               printf '%s\n' "$old_revision" > /opt/securewise/revision
@@ -60,30 +61,35 @@ mainSteps:
               rm -f /opt/securewise/revision
               rm -f /opt/securewise/rollback-revision
             fi
-            timeout 120s systemctl start securewise-worker securewise-website-worker
+            timeout 120s systemctl start securewise-worker
             systemctl is-active --quiet securewise-worker
-            systemctl is-active --quiet securewise-website-worker
             exit 1
           }
           trap rollback ERR
 
           timeout 120s systemctl stop securewise-website-worker securewise-worker
+          timeout 120s systemctl disable securewise-website-worker
+          if systemctl is-active --quiet securewise-website-worker; then
+            echo "Legacy website worker is still active; refusing a multi-consumer deployment." >&2
+            rollback
+          fi
           docker tag "securewise-worker:$revision" securewise-worker:local
-          timeout 120s systemctl start securewise-worker securewise-website-worker
+          timeout 120s systemctl enable securewise-worker
+          timeout 120s systemctl start securewise-worker
           sleep 30
           systemctl is-active --quiet securewise-worker
-          systemctl is-active --quiet securewise-website-worker
           systemctl is-active --quiet securewise-website-egress.service
           test "$(docker inspect -f '{{.State.Running}}' securewise-worker)" = "true"
-          test "$(docker inspect -f '{{.State.Running}}' securewise-website-worker)" = "true"
+          if docker inspect -f '{{.State.Running}}' securewise-website-worker 2>/dev/null | grep -qx true; then
+            echo "Legacy website worker container is still running." >&2
+            rollback
+          fi
           test "$(docker inspect -f '{{.Image}}' securewise-worker)" = "$(docker image inspect -f '{{.Id}}' securewise-worker:local)"
-          test "$(docker inspect -f '{{.Image}}' securewise-website-worker)" = "$(docker image inspect -f '{{.Id}}' securewise-worker:local)"
 
           read_worker_health_report() {
-            local container="$1"
             local output
             local report_count
-            if ! output=$(timeout 60s docker exec --user 10001:10001 "$container" \
+            if ! output=$(timeout 60s docker exec --user 10001:10001 securewise-worker \
               python manage.py securewise_worker --verify-running --expected-revision "$revision" 2>/dev/null); then
               return 1
             fi
@@ -92,21 +98,19 @@ mainSteps:
             grep '^SECUREWISE_WORKER_HEALTH=' <<<"$output"
           }
 
-          validate_worker_health_reports() {
-            printf '%s\n' "$health_report" "$website_health_report" |
+          validate_worker_health_report() {
+            printf '%s\n' "$health_report" |
               timeout 60s docker exec -i --user 10001:10001 securewise-worker \
                 python scripts/validate_securewise_worker_health.py \
-                --expected-revision "$revision" --expected-count 2 >/dev/null
+                --expected-revision "$revision" --expected-count 1 >/dev/null
           }
 
           health_report=""
-          website_health_report=""
           health_verified=false
           health_deadline=$((SECONDS + 1000))
           while (( SECONDS < health_deadline )); do
-            if health_report=$(read_worker_health_report securewise-worker) &&
-              website_health_report=$(read_worker_health_report securewise-website-worker); then
-              if ! validate_worker_health_reports; then
+            if health_report=$(read_worker_health_report); then
+              if ! validate_worker_health_report; then
                 echo "SecureWise worker health report failed contract validation." >&2
                 rollback
               fi
@@ -128,5 +132,5 @@ mainSteps:
           printf '%s\n' "$revision" > /opt/securewise/revision
           trap - ERR
           printf '%s\n' "$health_report"
-          echo "Deployed and verified $revision"
+          echo "Deployed and verified the single SecureWise worker at $revision"
           SECUREWISE_DEPLOY_BASH

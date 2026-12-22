@@ -36,6 +36,7 @@ from .models import (
     PentestTestProposal,
     SecureWiseApplicationTarget,
     SecureWiseAuditLog,
+    SecureWiseExecutionLease,
     SecureWiseFinding,
     SecureWiseGitHubAppInstallation,
     SecureWiseGitHubAppState,
@@ -1409,7 +1410,7 @@ class ScanViewSet(viewsets.ModelViewSet):
         )
         worker = active_workers[0] if active_workers else None
         worker_available = bool(active_workers)
-        capabilities = {capability for registration in active_workers for capability in registration.capabilities or ()}
+        capabilities = set(worker.capabilities or ()) if worker else set()
         engine_metrics = list(
             SecureWiseScanEngineResult.objects.filter(
                 scan__organization_id__in=organization_ids,
@@ -1427,7 +1428,7 @@ class ScanViewSet(viewsets.ModelViewSet):
         unreported_key_count = 0
         api_key_invalid = False
         current_key_fingerprint = None
-        for registration in active_workers:
+        for registration in [worker] if worker else []:
             worker_metrics = registration.metrics if isinstance(registration.metrics, dict) else {}
             encryption_key_fingerprint = worker_metrics.get("encryption_key_fingerprint")
             if not encryption_key_fingerprint:
@@ -1470,6 +1471,7 @@ class ScanViewSet(viewsets.ModelViewSet):
         from apps.securewise.services.worker_profile import experimental_low_resource_allowed
 
         runner_fleet = runner_fleet_summary(now=now)
+        global_lease = SecureWiseExecutionLease.objects.filter(key="global").first()
         website_readiness = _website_readiness(
             active_workers,
             organization_ids,
@@ -1478,6 +1480,7 @@ class ScanViewSet(viewsets.ModelViewSet):
         return Response(
             {
                 "worker_available": worker_available,
+                "active_worker_count": len(active_workers),
                 "docker_ready": "docker_daemon" in capabilities,
                 "capabilities": sorted(capabilities),
                 "worker_profile": metrics.get("worker_profile", "") if worker_available else "",
@@ -1551,6 +1554,8 @@ class ScanViewSet(viewsets.ModelViewSet):
                 "queue": {
                     "queued_scans": scans.filter(status="queued").count(),
                     "queued_pentests": pentests.filter(status="queued").count(),
+                    "global_busy": bool(global_lease and global_lease.job_id),
+                    "global_concurrency_limit": 1,
                     "stale_jobs": stale_jobs,
                     "failed_scans": scans.filter(status="failed", created_at__gte=recent_cutoff).count(),
                     "failed_pentests": pentests.filter(status="failed", created_at__gte=recent_cutoff).count(),

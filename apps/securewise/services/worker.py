@@ -10,13 +10,14 @@ import uuid
 from datetime import timedelta
 from pathlib import Path
 
-from django.db import DatabaseError, close_old_connections
+from django.db import DatabaseError, close_old_connections, transaction
 from django.db.models import Q
 from django.utils import timezone
 
 from apps.securewise.models import (
     PentestSession,
     SecureWiseMembership,
+    SecureWiseExecutionLease,
     SecureWiseScan,
     SecureWiseWorkerRegistration,
     securewise_encryption_key_fingerprint,
@@ -332,8 +333,40 @@ def _fail_stale_running_jobs(now, stale_before) -> None:
 
 
 def claim_next_job(worker_id: str = "") -> tuple[str, str] | None:
-    """Claim the oldest queued scan or AutoPentest session."""
+    """Atomically claim the oldest queued job behind the global execution slot."""
     now = timezone.now()
+    with transaction.atomic():
+        lease, _ = SecureWiseExecutionLease.objects.select_for_update().get_or_create(key="global")
+        if lease.job_id:
+            if lease.heartbeat_at and lease.heartbeat_at < now - STALE_CLAIM_AFTER:
+                _fail_stale_running_jobs(now, now - STALE_CLAIM_AFTER)
+            return None
+
+        claimed = _claim_next_job_locked(worker_id, now)
+        if claimed is None:
+            return None
+        job_type, job_id = claimed
+        lease.job_type = job_type
+        lease.job_id = job_id
+        lease.worker_id = worker_id
+        lease.fencing_token = secrets.token_hex(32)
+        lease.acquired_at = now
+        lease.heartbeat_at = now
+        lease.save(
+            update_fields=(
+                "job_type",
+                "job_id",
+                "worker_id",
+                "fencing_token",
+                "acquired_at",
+                "heartbeat_at",
+            )
+        )
+        return claimed
+
+
+def _claim_next_job_locked(worker_id: str, now) -> tuple[str, str] | None:
+    """Claim a job while the global queue lease row is locked."""
     stale_before = now - STALE_CLAIM_AFTER
     _fail_stale_running_jobs(now, stale_before)
     registration = None
@@ -487,12 +520,85 @@ def claim_next_job(worker_id: str = "") -> tuple[str, str] | None:
     return (job_type, str(job_id)) if claimed == 1 else None
 
 
-def release_worker_job(worker_id: str, job_id: str) -> None:
-    SecureWiseWorkerRegistration.objects.filter(worker_id=worker_id, active_job_id=job_id).update(
-        active_job_id="",
-        active_job_type="",
-        active_job_started_at=None,
-    )
+def release_worker_job(worker_id: str, job_id: str, fencing_token: str | None = None) -> None:
+    with transaction.atomic():
+        lease_filter = SecureWiseExecutionLease.objects.filter(
+            key="global",
+            worker_id=worker_id,
+            job_id=job_id,
+        )
+        if fencing_token:
+            lease_filter = lease_filter.filter(fencing_token=fencing_token)
+        released = lease_filter.update(
+            job_id="",
+            job_type="",
+            worker_id="",
+            fencing_token="",
+            acquired_at=None,
+            heartbeat_at=None,
+        )
+        if worker_id and released == 1:
+            SecureWiseWorkerRegistration.objects.filter(worker_id=worker_id, active_job_id=job_id).update(
+                active_job_id="",
+                active_job_type="",
+                active_job_started_at=None,
+            )
+
+
+def recover_stale_execution_lease(*, confirmed_worker_stopped: bool, now=None) -> bool:
+    """Release an abandoned slot only after every prior worker process has stopped."""
+    if not confirmed_worker_stopped:
+        raise ValueError("Recovery requires confirmation that all previous worker processes are stopped.")
+    now = now or timezone.now()
+    with transaction.atomic():
+        lease = SecureWiseExecutionLease.objects.select_for_update().filter(key="global").first()
+        if lease is None or not lease.job_id:
+            return False
+        if (
+            SecureWiseWorkerRegistration.objects.filter(
+                status="online",
+                last_seen_at__gte=now - timedelta(seconds=45),
+                active_job_id__gt="",
+            )
+            .exclude(worker_id=lease.worker_id)
+            .exists()
+        ):
+            raise ValueError(
+                "Another worker still reports an active job; the global execution lease was not recovered."
+            )
+
+        model = SecureWiseScan if lease.job_type == "scan" else PentestSession
+        job = model.objects.filter(id=lease.job_id).first()
+        if job is not None and job.status in (
+            _SCAN_ACTIVE_STATUSES if lease.job_type == "scan" else ("worker_claimed", "running")
+        ):
+            job.status = "failed"
+            job.completed_at = now
+            job.worker_claimed_at = None
+            job.error_message = STALE_EXECUTION_MESSAGE
+            job.save(update_fields=("status", "completed_at", "worker_claimed_at", "error_message"))
+
+        SecureWiseWorkerRegistration.objects.filter(
+            worker_id=lease.worker_id,
+            active_job_id=lease.job_id,
+        ).update(active_job_id="", active_job_type="", active_job_started_at=None)
+        lease.job_id = ""
+        lease.job_type = ""
+        lease.worker_id = ""
+        lease.fencing_token = ""
+        lease.acquired_at = None
+        lease.heartbeat_at = None
+        lease.save(
+            update_fields=(
+                "job_id",
+                "job_type",
+                "worker_id",
+                "fencing_token",
+                "acquired_at",
+                "heartbeat_at",
+            )
+        )
+        return True
 
 
 def process_next_job(worker_id: str = "") -> tuple[str, str] | None:
@@ -500,10 +606,21 @@ def process_next_job(worker_id: str = "") -> tuple[str, str] | None:
     if claimed is None:
         return None
     job_type, job_id = claimed
+    fencing_token = (
+        SecureWiseExecutionLease.objects.filter(
+            key="global",
+            worker_id=worker_id,
+            job_id=job_id,
+        )
+        .values_list("fencing_token", flat=True)
+        .first()
+    )
+    if not fencing_token:
+        return None
     stop_heartbeat = threading.Event()
     heartbeat = threading.Thread(
         target=_refresh_job_lease,
-        args=(stop_heartbeat, job_type, job_id, worker_id),
+        args=(stop_heartbeat, job_type, job_id, worker_id, fencing_token),
         daemon=True,
     )
     heartbeat.start()
@@ -520,11 +637,16 @@ def process_next_job(worker_id: str = "") -> tuple[str, str] | None:
     finally:
         stop_heartbeat.set()
         heartbeat.join(timeout=WORKER_HEARTBEAT_SECONDS + 1)
-        if worker_id:
-            release_worker_job(worker_id, job_id)
+        release_worker_job(worker_id, job_id, fencing_token)
 
 
-def _refresh_job_lease(stop: threading.Event, job_type: str, job_id: str, worker_id: str) -> None:
+def _refresh_job_lease(
+    stop: threading.Event,
+    job_type: str,
+    job_id: str,
+    worker_id: str,
+    fencing_token: str,
+) -> None:
     model = SecureWiseScan if job_type == "scan" else PentestSession
     active_statuses = _SCAN_ACTIVE_STATUSES if job_type == "scan" else ("worker_claimed", "running")
     while not stop.wait(WORKER_HEARTBEAT_SECONDS):
@@ -532,6 +654,12 @@ def _refresh_job_lease(stop: threading.Event, job_type: str, job_id: str, worker
         now = timezone.now()
         try:
             model.objects.filter(id=job_id, status__in=active_statuses).update(worker_claimed_at=now)
+            SecureWiseExecutionLease.objects.filter(
+                key="global",
+                worker_id=worker_id,
+                job_id=job_id,
+                fencing_token=fencing_token,
+            ).update(heartbeat_at=now)
             if worker_id:
                 SecureWiseWorkerRegistration.objects.filter(worker_id=worker_id, active_job_id=job_id).update(
                     last_seen_at=now,

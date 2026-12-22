@@ -9,6 +9,8 @@ User=securewise-worker
 Group=securewise-worker
 EnvironmentFile=/etc/securewise/worker.env
 WorkingDirectory=/opt/securewise/backend
+Environment=SECUREWISE_WORKER_PROFILE=standard
+ExecStartPre=/opt/securewise/backend/venv/bin/python manage.py securewise_worker --recover-stale-lease --confirm-worker-stopped
 ExecStartPre=/opt/securewise/backend/venv/bin/python manage.py securewise_worker --prepare-runtime-images --check-connectivity
 ExecStart=/opt/securewise/backend/venv/bin/python manage.py securewise_worker --poll-interval 2
 Restart=on-failure

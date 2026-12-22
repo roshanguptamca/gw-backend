@@ -17,7 +17,6 @@ def test_playwright_image_build_context_contains_only_pinned_runtime_sources(mon
 
     monkeypatch.setattr(worker_images, "is_docker_available", lambda: (True, ""))
     monkeypatch.setattr(worker_images, "is_docker_rootless", lambda: True)
-    monkeypatch.setattr(worker_images, "is_autopentest_api_worker", lambda: False)
     monkeypatch.setattr(worker_images, "autopentest_api_worker_configured", lambda: False)
     monkeypatch.setattr(worker_images, "browser_worker_configured", lambda: True)
     monkeypatch.setattr(
@@ -44,13 +43,12 @@ def test_playwright_image_build_context_contains_only_pinned_runtime_sources(mon
     assert status["playwright"] is True
 
 
-def test_api_runner_image_is_pulled_only_for_configured_rootless_api_worker(monkeypatch, tmp_path):
+def test_api_runner_image_is_prepared_for_a_configured_standard_worker(monkeypatch, tmp_path):
     image_available = {"api": False}
     commands = []
 
     monkeypatch.setattr(worker_images, "is_docker_available", lambda: (True, ""))
     monkeypatch.setattr(worker_images, "is_docker_rootless", lambda: True)
-    monkeypatch.setattr(worker_images, "is_autopentest_api_worker", lambda: True)
     monkeypatch.setattr(worker_images, "autopentest_api_worker_configured", lambda: True)
     monkeypatch.setattr(worker_images, "browser_worker_configured", lambda: False)
     monkeypatch.setattr(
@@ -74,7 +72,6 @@ def test_api_runner_image_is_pulled_only_for_configured_rootless_api_worker(monk
 def test_configured_runtime_fails_closed_without_rootless_docker(monkeypatch, tmp_path):
     monkeypatch.setattr(worker_images, "is_docker_available", lambda: (True, ""))
     monkeypatch.setattr(worker_images, "is_docker_rootless", lambda: False)
-    monkeypatch.setattr(worker_images, "is_autopentest_api_worker", lambda: False)
     monkeypatch.setattr(worker_images, "autopentest_api_worker_configured", lambda: False)
     monkeypatch.setattr(worker_images, "browser_worker_configured", lambda: True)
 

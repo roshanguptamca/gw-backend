@@ -756,6 +756,26 @@ class SecureWiseWorkerRegistration(models.Model):
         ordering = ["worker_id"]
 
 
+class SecureWiseExecutionLease(models.Model):
+    """Database-backed global slot shared by every SecureWise queue consumer."""
+
+    key = models.CharField(max_length=20, primary_key=True, default="global")
+    job_id = models.CharField(max_length=64, blank=True)
+    job_type = models.CharField(max_length=20, blank=True)
+    worker_id = models.CharField(max_length=200, blank=True)
+    fencing_token = models.CharField(max_length=64, blank=True)
+    acquired_at = models.DateTimeField(null=True, blank=True)
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(key="global"),
+                name="sw_execution_lease_global_singleton",
+            )
+        ]
+
+
 PENTEST_SESSION_STATUS_CHOICES = [
     ("pending", "Pending"),
     ("queued", "Queued"),

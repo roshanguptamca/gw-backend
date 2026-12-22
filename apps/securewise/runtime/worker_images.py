@@ -16,7 +16,6 @@ from apps.securewise.runtime.docker_runner import (
 from apps.securewise.services.worker_profile import (
     autopentest_api_worker_configured,
     browser_worker_configured,
-    is_autopentest_api_worker,
 )
 
 PLAYWRIGHT_RUNNER_IMAGE = "securewise-playwright:1.57.0"
@@ -94,7 +93,7 @@ def _prepare_playwright_image(repository_root: Path) -> None:
 def prepare_worker_runtime_images(repository_root: Path) -> dict[str, bool]:
     """Pull/build explicitly configured images and return verified local image availability."""
     docker_available = is_docker_available()[0]
-    if is_autopentest_api_worker() and autopentest_api_worker_configured():
+    if autopentest_api_worker_configured():
         _require_rootless_docker()
         if not is_docker_image_available(API_REQUEST_RUNNER_IMAGE):
             _run_docker(["docker", "pull", API_REQUEST_RUNNER_IMAGE])

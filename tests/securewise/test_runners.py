@@ -11,6 +11,7 @@ from apps.securewise.models import (
     SecureWiseOrganization,
     SecureWiseProject,
     SecureWiseScan,
+    SecureWiseExecutionLease,
     SecureWiseWorkerRegistration,
 )
 from apps.securewise.services import url_security
@@ -20,7 +21,12 @@ from apps.securewise.services.runners import (
     select_runner,
     worker_supports_scan,
 )
-from apps.securewise.services.worker import claim_next_job, heartbeat_worker, release_worker_job
+from apps.securewise.services.worker import (
+    claim_next_job,
+    heartbeat_worker,
+    recover_stale_execution_lease,
+    release_worker_job,
+)
 
 pytestmark = pytest.mark.django_db
 
@@ -129,6 +135,119 @@ def test_worker_slot_allows_only_one_active_job(queued_scan):
     release_worker_job("single-slot", str(queued_scan.id))
     registration.refresh_from_db()
     assert registration.active_job_id == ""
+
+
+def test_global_queue_slot_serializes_different_workers(queued_scan):
+    next_scan = SecureWiseScan.objects.create(
+        organization=queued_scan.organization,
+        project=queued_scan.project,
+        scan_type="sast",
+        status="queued",
+        triggered_by=queued_scan.triggered_by,
+    )
+    first_worker = SecureWiseWorkerRegistration.objects.create(
+        worker_id="global-slot-first",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="online",
+        last_seen_at=timezone.now(),
+    )
+    second_worker = SecureWiseWorkerRegistration.objects.create(
+        worker_id="global-slot-second",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="online",
+        last_seen_at=timezone.now(),
+    )
+
+    first_claim = claim_next_job(first_worker.worker_id)
+    assert first_claim == ("scan", str(queued_scan.id))
+    lease = SecureWiseExecutionLease.objects.get(key="global")
+    assert lease.job_id == str(queued_scan.id)
+    assert lease.worker_id == first_worker.worker_id
+    assert len(lease.fencing_token) == 64
+    assert claim_next_job(second_worker.worker_id) is None
+
+    release_worker_job(first_worker.worker_id, str(queued_scan.id), lease.fencing_token)
+
+    assert claim_next_job(second_worker.worker_id) == ("scan", str(next_scan.id))
+
+
+def test_global_queue_lease_requires_confirmed_stale_recovery(queued_scan):
+    stale_at = timezone.now() - timedelta(minutes=35)
+    queued_scan.status = "running_sast"
+    queued_scan.worker_claimed_at = stale_at
+    queued_scan.save(update_fields=("status", "worker_claimed_at"))
+    SecureWiseExecutionLease.objects.create(
+        key="global",
+        job_id=str(queued_scan.id),
+        job_type="scan",
+        worker_id="stale-global-worker",
+        fencing_token="a" * 64,
+        acquired_at=stale_at,
+        heartbeat_at=stale_at,
+    )
+    SecureWiseWorkerRegistration.objects.create(
+        worker_id="stale-global-worker",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="offline",
+        last_seen_at=stale_at,
+        active_job_id=str(queued_scan.id),
+        active_job_type="scan",
+        active_job_started_at=stale_at,
+    )
+    replacement = SecureWiseWorkerRegistration.objects.create(
+        worker_id="global-slot-replacement",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="online",
+        last_seen_at=timezone.now(),
+    )
+    other_active_worker = SecureWiseWorkerRegistration.objects.create(
+        worker_id="other-active-worker",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="online",
+        last_seen_at=timezone.now(),
+        active_job_id="other-job",
+        active_job_type="scan",
+        active_job_started_at=timezone.now(),
+    )
+
+    assert claim_next_job(replacement.worker_id) is None
+    queued_scan.refresh_from_db()
+    assert queued_scan.status == "failed"
+    assert SecureWiseExecutionLease.objects.get(key="global").job_id == str(queued_scan.id)
+
+    with pytest.raises(ValueError, match="Another worker still reports an active job"):
+        recover_stale_execution_lease(confirmed_worker_stopped=True)
+    other_active_worker.status = "offline"
+    other_active_worker.save(update_fields=("status",))
+    assert recover_stale_execution_lease(confirmed_worker_stopped=True)
+    lease = SecureWiseExecutionLease.objects.get(key="global")
+    assert lease.job_id == ""
+    assert claim_next_job(replacement.worker_id) is None
+
+
+def test_stale_worker_fencing_token_cannot_release_current_job(queued_scan):
+    worker = SecureWiseWorkerRegistration.objects.create(
+        worker_id="fenced-release-worker",
+        capabilities=["sast"],
+        metrics={"architecture": "amd64"},
+        status="online",
+        last_seen_at=timezone.now(),
+    )
+    assert claim_next_job(worker.worker_id) == ("scan", str(queued_scan.id))
+    lease = SecureWiseExecutionLease.objects.get(key="global")
+    release_worker_job(worker.worker_id, str(queued_scan.id), "0" * 64)
+
+    lease.refresh_from_db()
+    assert lease.job_id == str(queued_scan.id)
+
+    release_worker_job(worker.worker_id, str(queued_scan.id), lease.fencing_token)
+    lease.refresh_from_db()
+    assert lease.job_id == ""
 
 
 def test_worker_heartbeat_preserves_discovered_capabilities(monkeypatch):

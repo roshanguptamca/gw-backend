@@ -40,6 +40,25 @@ def test_worker_command_rejects_nonpositive_poll_interval():
         securewise_worker.Command(stdout=StringIO(), stderr=StringIO()).handle(poll_interval=0)
 
 
+def test_stale_lease_recovery_requires_explicit_stopped_worker_confirmation(monkeypatch):
+    recovery = Mock(return_value=True)
+    monkeypatch.setattr(securewise_worker, "recover_stale_execution_lease", recovery)
+    command = securewise_worker.Command(stdout=StringIO(), stderr=StringIO())
+    options = {
+        "poll_interval": 2,
+        "check_connectivity": False,
+        "verify_running": False,
+        "expected_revision": "",
+        "recover_stale_lease": True,
+    }
+
+    with pytest.raises(CommandError, match="requires --confirm-worker-stopped"):
+        command.handle(**options, confirm_worker_stopped=False)
+
+    command.handle(**options, confirm_worker_stopped=True)
+    recovery.assert_called_once_with(confirmed_worker_stopped=True)
+
+
 def test_worker_command_retries_database_connection_without_retrying_a_job(monkeypatch):
     registration = Mock(capabilities=["sast"])
     register = Mock(return_value=registration)

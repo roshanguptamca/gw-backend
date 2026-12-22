@@ -43,11 +43,11 @@ def test_ssm_document_preserves_deployment_path_and_verifies_worker_health():
     assert '--build-arg "SECUREWISE_WORKER_REVISION=$revision"' in script
     assert "systemctl is-active --quiet securewise-website-egress.service" in script
     assert "docker inspect -f '{{.State.Running}}' securewise-worker" in script
-    assert "docker inspect -f '{{.State.Running}}' securewise-website-worker" in script
+    assert "systemctl disable securewise-website-worker" in script
+    assert "systemctl start securewise-worker securewise-website-worker" not in script
     assert "securewise-worker:rollback" in script
-    assert "read_worker_health_report securewise-worker" in script
-    assert "read_worker_health_report securewise-website-worker" in script
-    assert "--expected-count 2" in script
+    assert "read_worker_health_report" in script
+    assert "--expected-count 1" in script
     assert "timeout 1200s docker build" in script
     assert "health_deadline=$((SECONDS + 1000))" in script
     assert (
@@ -55,7 +55,7 @@ def test_ssm_document_preserves_deployment_path_and_verifies_worker_health():
         'post-restart health verification." >&2 rollback fi'
     ) in normalized_script
     assert (
-        'docker exec --user 10001:10001 "$container" python manage.py securewise_worker '
+        "docker exec --user 10001:10001 securewise-worker python manage.py securewise_worker "
         '--verify-running --expected-revision "$revision"'
     ) in normalized_script
     assert "printf '%s\\n' \"$health_report\"" in script
@@ -98,18 +98,20 @@ def _health_report(revision, *, capabilities=(), configuration=None, images=None
         "database_connected": True,
         "restricted_auth_table_access": "verified",
         "heartbeat_age_seconds": 4,
+        "active_worker_count": 1,
+        "credential_encryption_compatible": True,
+        "worker_profile": "standard",
+        "docker_available": True,
         "worker_revision": revision,
-        "capabilities": list(capabilities),
-        "isolation_capabilities": (
-            ["docker_rootless"] if {"autopentest_authenticated_api", "playwright"}.intersection(capabilities) else []
-        ),
+        "capabilities": list(set(capabilities) | {"sast", "sca", "secrets", "iac", "api", "dast", "container"}),
+        "isolation_capabilities": (["docker_rootless"]),
         "runtime_images": images or {"api_request_runner": False, "playwright": False},
         "runtime_configuration": configuration or {"authenticated_api": False, "browser": False},
         "host_egress_proof_fresh": fresh_egress,
     }
 
 
-def test_health_validator_checks_both_worker_reports():
+def test_health_validator_requires_one_full_worker_report():
     revision = "a" * 40
     primary = _health_report(
         revision,
@@ -117,31 +119,19 @@ def test_health_validator_checks_both_worker_reports():
         configuration={"authenticated_api": True, "browser": False},
         images={"api_request_runner": True, "playwright": False},
     )
-    website = _health_report(
-        revision,
-        capabilities=["url_egress_restricted"],
-        fresh_egress=True,
-    )
-
     validated = validate_reports(
-        [
-            "SECUREWISE_WORKER_HEALTH=" + json.dumps(primary),
-            "SECUREWISE_WORKER_HEALTH=" + json.dumps(website),
-        ],
+        ["SECUREWISE_WORKER_HEALTH=" + json.dumps(primary)],
         revision,
-        expected_count=2,
+        expected_count=1,
     )
 
-    assert len(validated) == 2
-    website["database_connected"] = False
-    with pytest.raises(ValueError, match="worker 2 database connectivity"):
+    assert len(validated) == 1
+    primary["docker_available"] = False
+    with pytest.raises(ValueError, match="rootless Docker"):
         validate_reports(
-            [
-                "SECUREWISE_WORKER_HEALTH=" + json.dumps(primary),
-                "SECUREWISE_WORKER_HEALTH=" + json.dumps(website),
-            ],
+            ["SECUREWISE_WORKER_HEALTH=" + json.dumps(primary)],
             revision,
-            expected_count=2,
+            expected_count=1,
         )
 
 
@@ -234,4 +224,5 @@ exit 0
     assert (securewise_root / "rollback-revision").read_text(encoding="utf-8").strip() == previous_revision
     calls = call_log.read_text(encoding="utf-8")
     assert "docker tag sha256:old securewise-worker:local" in calls
-    assert "systemctl start securewise-worker securewise-website-worker" in calls
+    assert "systemctl disable securewise-website-worker" in calls
+    assert "systemctl start securewise-worker" in calls
