@@ -1,7 +1,5 @@
 name: SecureWise AWS authentication
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -19,7 +17,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::825834484046:role/SecureWiseGitHubDeployment
-          aws-region: eu-west-1
+          aws-region: eu-central-1
           allowed-account-ids: '825834484046'
           role-duration-seconds: 900
       - name: Verify AWS identity

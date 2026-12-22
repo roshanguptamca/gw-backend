@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from scripts import wait_for_render_deployment
 from scripts.validate_securewise_worker_health import validate_reports
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -85,9 +86,147 @@ def test_github_deployment_passes_expected_revision_to_ssm():
     assert "validate_securewise_worker_health.py --expected-revision" in step["run"]
     assert "--expected-count 1" in step["run"]
     deploy_job = workflow["jobs"]["deploy"]
-    assert deploy_job["timeout-minutes"] == "60"
+    assert deploy_job["timeout-minutes"] == "100"
+    assert deploy_job["environment"] == "Production"
+    assert "vars.SECUREWISE_WORKER_DEPLOYMENT_ENABLED" not in deploy_job["if"]
+    assert workflow["on"]["workflow_run"]["workflows"] == ["Backend CI"]
+    assert "workflow_dispatch" not in workflow["on"]
+    step_names = [step.get("name", step.get("uses")) for step in deploy_job["steps"]]
+    approval_step = next(
+        step for step in deploy_job["steps"] if step.get("name") == "Require protected Production environment"
+    )
+    assert "required_reviewers" in approval_step["run"]
+    assert "prevent_self_review" in approval_step["run"]
+    assert step_names.index("Require protected Production environment") < step_names.index(
+        "Wait for production backend and database migrations"
+    )
+    assert step_names.index("Wait for production backend and database migrations") < step_names.index(
+        "aws-actions/configure-aws-credentials@v4"
+    )
+    assert step_names.index("aws-actions/configure-aws-credentials@v4") < step_names.index("Deploy and verify workers")
+    render_step = next(
+        step
+        for step in deploy_job["steps"]
+        if step.get("name") == "Wait for production backend and database migrations"
+    )
+    assert render_step["env"]["RENDER_API_KEY"] == "${{ secrets.RENDER_API_KEY }}"
     checkout_step = next(step for step in deploy_job["steps"] if step.get("uses") == "actions/checkout@v4")
     assert checkout_step["with"]["persist-credentials"] == "false"
+    aws_step = next(
+        step for step in deploy_job["steps"] if step.get("uses") == "aws-actions/configure-aws-credentials@v4"
+    )
+    assert aws_step["with"]["aws-region"] == "eu-central-1"
+
+    auth_workflow = yaml.load(
+        (REPOSITORY_ROOT / ".github/workflows/securewise-aws-oidc.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    assert "workflow_dispatch" in auth_workflow["on"]
+    assert "push" not in auth_workflow["on"]
+    auth_step = next(
+        step for step in auth_workflow["jobs"]["authenticate"]["steps"] if step.get("name") == "Authenticate to AWS"
+    )
+    assert auth_step["with"]["aws-region"] == "eu-central-1"
+
+
+def test_postgresql_concurrency_job_runs_the_unmodified_global_claim_test():
+    workflow = yaml.load(
+        (REPOSITORY_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    job = workflow["jobs"]["postgres-concurrency"]
+
+    assert job["env"]["DB_ENGINE"] == "postgresql"
+    assert job["env"]["SECUREWISE_REQUIRE_POSTGRESQL_TEST"] == "1"
+    assert job["services"]["postgres"]["image"] == "postgres:16"
+    assert "test_two_workers_starting_together_claim_at_most_one_assessment" in job["steps"][-1]["run"]
+    assert "test_global_queue_slot_serializes_different_workers" in job["steps"][-1]["run"]
+
+
+def test_render_wait_requires_the_exact_main_revision_to_be_live(monkeypatch):
+    revision = "a" * 40
+    requests = []
+    responses = iter(
+        [
+            [
+                {
+                    "service": {
+                        "id": "srv-example123",
+                        "name": "gw-backend",
+                        "branch": "main",
+                        "repo": "https://github.com/roshanguptamca/gw-backend",
+                    }
+                }
+            ],
+            [{"deploy": {"id": "dep-building", "commit": {"id": revision}, "status": "build_in_progress"}}],
+            [{"deploy": {"id": "dep-live", "commit": {"id": revision}, "status": "live"}}],
+        ]
+    )
+
+    def fake_request(path, api_key):
+        requests.append((path, api_key))
+        return next(responses)
+
+    monkeypatch.setattr(wait_for_render_deployment, "_request_json", fake_request)
+    monkeypatch.setattr(wait_for_render_deployment.time, "sleep", lambda _: None)
+
+    result = wait_for_render_deployment.wait_for_render_deployment("synthetic-render-key", revision)
+
+    assert result == {"deployment_id": "dep-live", "revision": revision}
+    assert all(api_key == "synthetic-render-key" for _, api_key in requests)
+    assert "/services/srv-example123/deploys?limit=100" in requests[1][0]
+
+
+def test_render_backend_migration_runs_before_live_deployment():
+    blueprint = yaml.safe_load((REPOSITORY_ROOT / "render.yaml").read_text(encoding="utf-8"))
+    backend = next(service for service in blueprint["services"] if service["name"] == "gw-backend")
+
+    assert "python manage.py migrate --noinput" in backend["buildCommand"]
+    assert backend["healthCheckPath"] == "/api/accounts/session/"
+
+
+def test_render_wait_rejects_failed_backend_deployment(monkeypatch):
+    revision = "b" * 40
+    responses = iter(
+        [
+            [
+                {
+                    "service": {
+                        "id": "srv-example123",
+                        "name": "gw-backend",
+                        "branch": "main",
+                        "repo": "https://github.com/roshanguptamca/gw-backend",
+                    }
+                }
+            ],
+            [{"deploy": {"id": "dep-failed", "commit": {"id": revision}, "status": "build_failed"}}],
+        ]
+    )
+    monkeypatch.setattr(wait_for_render_deployment, "_request_json", lambda *args: next(responses))
+
+    with pytest.raises(RuntimeError, match="build_failed"):
+        wait_for_render_deployment.wait_for_render_deployment("synthetic-render-key", revision)
+
+
+def test_render_wait_rejects_a_backend_service_from_an_untrusted_repository(monkeypatch):
+    revision = "c" * 40
+    monkeypatch.setattr(
+        wait_for_render_deployment,
+        "_request_json",
+        lambda *args: [
+            {
+                "service": {
+                    "id": "srv-example123",
+                    "name": "gw-backend",
+                    "branch": "main",
+                    "repo": "https://example.invalid/roshanguptamca/gw-backend",
+                }
+            }
+        ],
+    )
+
+    with pytest.raises(RuntimeError, match="not configured for the production backend"):
+        wait_for_render_deployment.wait_for_render_deployment("synthetic-render-key", revision)
 
 
 def test_worker_image_receives_deployed_revision_at_build_time():
