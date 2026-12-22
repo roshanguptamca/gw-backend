@@ -12,7 +12,7 @@ from django.utils import timezone
 import pytest
 
 from apps.securewise.management.commands import securewise_runtime_digest, securewise_worker
-from apps.securewise.models import SecureWiseWorkerRegistration
+from apps.securewise.models import SecureWiseWorkerRegistration, securewise_encryption_key_fingerprint
 from apps.securewise.runtime import worker_images
 
 
@@ -99,6 +99,7 @@ def test_verify_running_reports_revision_and_sanitized_readiness(monkeypatch):
         metrics={
             "worker_profile": "autopentest_api",
             "worker_revision": revision,
+            "encryption_key_fingerprint": securewise_encryption_key_fingerprint(),
             "runtime_images": {"api_request_runner": False, "playwright": True},
             "runtime_configuration": {"authenticated_api": True, "browser": False},
             "docker_available": True,

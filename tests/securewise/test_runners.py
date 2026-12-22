@@ -7,11 +7,11 @@ from django.utils import timezone
 import pytest
 
 from apps.securewise.models import (
+    SecureWiseExecutionLease,
     SecureWiseMembership,
     SecureWiseOrganization,
     SecureWiseProject,
     SecureWiseScan,
-    SecureWiseExecutionLease,
     SecureWiseWorkerRegistration,
 )
 from apps.securewise.services import url_security

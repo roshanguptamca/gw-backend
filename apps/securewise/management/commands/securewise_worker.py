@@ -99,10 +99,7 @@ class Command(BaseCommand):
             self._verify_running_worker(expected_revision)
             return
 
-        from apps.securewise.services.worker_profile import (
-            autopentest_api_worker_configured,
-            browser_worker_configured,
-        )
+        from apps.securewise.services.worker_profile import autopentest_api_worker_configured, browser_worker_configured
 
         if (
             options.get("prepare_runtime_images", False)

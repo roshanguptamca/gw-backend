@@ -16,6 +16,7 @@ from apps.securewise.runtime.docker_runner import (
 from apps.securewise.services.worker_profile import (
     autopentest_api_worker_configured,
     browser_worker_configured,
+    is_autopentest_api_worker,
 )
 
 PLAYWRIGHT_RUNNER_IMAGE = "securewise-playwright:1.57.0"

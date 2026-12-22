@@ -16,8 +16,8 @@ from django.utils import timezone
 
 from apps.securewise.models import (
     PentestSession,
-    SecureWiseMembership,
     SecureWiseExecutionLease,
+    SecureWiseMembership,
     SecureWiseScan,
     SecureWiseWorkerRegistration,
     securewise_encryption_key_fingerprint,
