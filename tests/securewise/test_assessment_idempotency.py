@@ -74,6 +74,8 @@ def test_idempotency_is_user_scoped_and_replay_respects_tenant_access(assessment
     other_client.force_authenticate(user=other)
     assert other_client.post("/api/securewise/scans/", payload, format="json", **headers).status_code == 201
     assert SecureWiseScan.objects.count() == 2
+    SecureWiseMembership.objects.filter(organization=organization, user=user).update(role="viewer")
+    assert client.post("/api/securewise/scans/", payload, format="json", **headers).status_code == 403
     SecureWiseMembership.objects.filter(organization=organization, user=user).delete()
     assert client.post("/api/securewise/scans/", payload, format="json", **headers).status_code == 409
 

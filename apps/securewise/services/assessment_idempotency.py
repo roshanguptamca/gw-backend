@@ -11,10 +11,11 @@ from functools import wraps
 from django.conf import settings
 from django.db import transaction
 
-from rest_framework.exceptions import APIException, ValidationError
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 from rest_framework.response import Response
 
 from apps.securewise.models import SecureWiseAssessmentIdempotency
+from apps.securewise.permissions import WRITE_ROLES, _membership
 
 
 class IdempotencyConflict(APIException):
@@ -58,6 +59,9 @@ def idempotent_assessment(*, public_check: bool = False):
                     resource = self.get_queryset().filter(pk=record.resource_id).first()
                     if resource is None or record.response_status is None:
                         raise IdempotencyConflict("The prior assessment is no longer available.")
+                    membership = _membership(request.user, resource.organization)
+                    if membership is None or membership.role not in WRITE_ROLES:
+                        raise PermissionDenied("You do not have permission to submit assessments.")
                     if public_check:
                         data = {"id": str(resource.id), "status": resource.status, "target_url": resource.target_url}
                     else:
