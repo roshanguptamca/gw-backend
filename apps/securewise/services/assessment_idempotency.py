@@ -37,6 +37,9 @@ def idempotent_assessment(*, public_check: bool = False):
                 return view(self, request, *args, **kwargs)
             if not re.fullmatch(r"[A-Za-z0-9._-]{16,128}", key):
                 raise ValidationError({"detail": "Invalid assessment idempotency key."})
+            bound_user = re.match(r"^u([0-9]+)\.", key)
+            if bound_user and bound_user.group(1) != str(request.user.pk):
+                raise PermissionDenied("The assessment retry belongs to a different session.")
             try:
                 payload = json.dumps(request.data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
             except (TypeError, ValueError):

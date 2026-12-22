@@ -63,6 +63,18 @@ def test_same_key_with_changed_request_is_rejected(assessment_context):
     assert SecureWiseScan.objects.count() == 1
 
 
+def test_user_bound_retry_key_cannot_be_replayed_by_another_user(assessment_context, django_user_model):
+    client, user, organization, project, repository = assessment_context
+    other = django_user_model.objects.create_user(username="idempotent-session-change")
+    SecureWiseMembership.objects.create(organization=organization, user=other, role="security_engineer")
+    payload = {"project": str(project.id), "repository": str(repository.id), "scan_type": "sast"}
+    headers = {"HTTP_IDEMPOTENCY_KEY": f"u{user.pk}.assessment-key-123456"}
+    assert client.post("/api/securewise/scans/", payload, format="json", **headers).status_code == 201
+    client.force_authenticate(user=other)
+    assert client.post("/api/securewise/scans/", payload, format="json", **headers).status_code == 403
+    assert SecureWiseScan.objects.count() == 1
+
+
 def test_idempotency_is_user_scoped_and_replay_respects_tenant_access(assessment_context, django_user_model):
     client, user, organization, project, repository = assessment_context
     payload = {"project": str(project.id), "repository": str(repository.id), "scan_type": "sast"}
