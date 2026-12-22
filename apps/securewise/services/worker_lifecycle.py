@@ -21,6 +21,7 @@ from apps.securewise.models import (
     SecureWiseExecutionLease,
     SecureWiseScan,
     SecureWiseWorkerLifecycle,
+    SecureWiseWorkerProvisioningRequest,
     SecureWiseWorkerRegistration,
 )
 from apps.securewise.services.worker import _SCAN_ACTIVE_STATUSES
@@ -79,6 +80,12 @@ def record_submission() -> None:
         lease.save(update_fields=("maintenance_mode",))
     lifecycle.idle_since = None
     lifecycle.save(update_fields=("state", "transition_token", "idle_since", "updated_at"))
+
+
+def record_queued_assessment() -> None:
+    """Persist a deduplicated reconciliation request inside the queue transaction."""
+    _lock_state()
+    SecureWiseWorkerProvisioningRequest.objects.get_or_create(key="global")
 
 
 def observe_idle(instance_id: str) -> bool:

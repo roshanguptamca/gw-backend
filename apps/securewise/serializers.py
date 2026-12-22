@@ -31,7 +31,7 @@ from .models import (
     SecureWiseTestingAuthorization,
 )
 from .runtime.logs import redact_secrets, tail_lines
-from .services.worker_lifecycle import record_submission
+from .services.worker_lifecycle import record_queued_assessment, record_submission
 
 User = get_user_model()
 
@@ -1105,6 +1105,7 @@ class PentestSessionSerializer(serializers.ModelSerializer):
             session.set_auth_config(auth_config)
             session.save(update_fields=["_encrypted_auth_config"])
         PentestScope.objects.bulk_create([PentestScope(session=session, **scope) for scope in scopes])
+        record_queued_assessment()
         return session
 
     def get_error_message(self, obj):

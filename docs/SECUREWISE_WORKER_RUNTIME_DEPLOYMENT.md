@@ -59,8 +59,9 @@ workflow; changing the GitHub workflow does not update the AWS SSM document.
 ### Dedicated provisioning GitHub App
 
 The Phase 2 provisioning integration is incomplete and is not connected to
-assessment submission or worker startup. Its restricted dispatch helper does
-not itself provision an instance or reconcile uncertain dispatches.
+worker startup. Queued submissions persist a deduplicated reconciliation
+request, but nothing consumes it yet. The restricted dispatch helper does not
+itself provision an instance or reconcile uncertain dispatches.
 
 For the future event-driven integration, create a separate GitHub App and
 install it on **only** `roshanguptamca/gw-backend`. Grant repository

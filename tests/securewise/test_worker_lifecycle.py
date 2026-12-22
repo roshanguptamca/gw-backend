@@ -11,6 +11,7 @@ from apps.securewise.models import (
     SecureWiseProject,
     SecureWiseScan,
     SecureWiseWorkerLifecycle,
+    SecureWiseWorkerProvisioningRequest,
 )
 from apps.securewise.services.worker_lifecycle import (
     LifecycleBlocked,
@@ -21,6 +22,7 @@ from apps.securewise.services.worker_lifecycle import (
     finish_deployment,
     idle_timeout_seconds,
     observe_idle,
+    record_queued_assessment,
     record_submission,
 )
 
@@ -54,6 +56,25 @@ def test_idle_observation_persists_across_worker_restart(worker):
     assert observe_idle(worker.instance_id)
     worker.refresh_from_db()
     assert worker.idle_since == original
+
+
+def test_queued_work_without_healthy_worker_persists_one_provisioning_request():
+    with transaction.atomic():
+        record_submission()
+        record_queued_assessment()
+        request_id = SecureWiseWorkerProvisioningRequest.objects.get().request_id
+        record_queued_assessment()
+    request = SecureWiseWorkerProvisioningRequest.objects.get()
+    assert request.request_id == request_id
+    assert request.state == "pending"
+
+
+def test_provisioning_request_rolls_back_with_submission():
+    with pytest.raises(RuntimeError), transaction.atomic():
+        record_submission()
+        record_queued_assessment()
+        raise RuntimeError("abort")
+    assert not SecureWiseWorkerProvisioningRequest.objects.exists()
 
 
 def test_idle_drain_rejects_work_and_requires_elapsed_timeout(worker, monkeypatch):

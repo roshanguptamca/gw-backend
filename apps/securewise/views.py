@@ -90,7 +90,7 @@ from .services.repository import (
     validate_url_format,
 )
 from .services.worker import _SCAN_ACTIVE_STATUSES
-from .services.worker_lifecycle import record_submission
+from .services.worker_lifecycle import record_queued_assessment, record_submission
 
 logger = logging.getLogger(__name__)
 
@@ -1638,6 +1638,7 @@ class ScanViewSet(viewsets.ModelViewSet):
                 "active_tests": False,
             },
         )
+        record_queued_assessment()
         SecureWiseAuditLog.objects.create(
             organization=project.organization,
             user=request.user,
@@ -1674,6 +1675,7 @@ class ScanViewSet(viewsets.ModelViewSet):
             )
         scan.status = "queued"
         scan.save(update_fields=["status"])
+        record_queued_assessment()
         serializer = self.get_serializer(scan)
         return Response(serializer.data)
 
@@ -1754,6 +1756,7 @@ class ScanViewSet(viewsets.ModelViewSet):
                 "quality_gate_passed",
             ]
         )
+        record_queued_assessment()
         SecureWiseAuditLog.objects.create(
             organization=scan.organization,
             user=request.user,
@@ -2006,6 +2009,7 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
                 "updated_at",
             ]
         )
+        record_queued_assessment()
         _audit(
             request.user,
             "pentest_session_retried",
@@ -2053,6 +2057,7 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
                 "updated_at",
             ]
         )
+        record_queued_assessment()
         _audit(
             request.user,
             "pentest_execution_queued",
