@@ -44,6 +44,12 @@ reported instance, network, storage, Spot, metadata and tag configuration, and
 does not print user data. The digest is not yet configured or approved, and
 this standalone check is not yet connected to a provisioning workflow.
 
+The draft `worker_ec2_inventory` service checks the AWS account, region,
+worker tags, all inventory pages and an explicitly recorded instance ID.
+An absent instance or an AWS not-found error is not treated as proof of
+termination. This read-only check does not update lifecycle state and is not
+yet connected to dispatch, provisioning or termination.
+
 The deployment role requires `ec2:DescribeInstances`,
 `ec2:DescribeInstanceStatus`, and `ssm:DescribeInstanceInformation` for
 discovery and readiness, in addition to its existing SSM and STS permissions.
