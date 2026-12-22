@@ -17,11 +17,15 @@ from django.utils import timezone
 
 from apps.securewise.models import SecureWiseWorkerRegistration, securewise_encryption_key_fingerprint
 from apps.securewise.services.worker import (
+    begin_global_queue_drain,
     default_worker_id,
+    global_queue_is_idle,
     heartbeat_worker,
+    isolate_worker_process_group,
     process_next_job,
     recover_stale_execution_lease,
     register_worker,
+    resume_global_queue,
 )
 
 _MAX_DATABASE_RETRIES = 5
@@ -67,6 +71,19 @@ class Command(BaseCommand):
             action="store_true",
             help="Required acknowledgement for --recover-stale-lease.",
         )
+        parser.add_argument(
+            "--confirm-runtime-terminated",
+            action="store_true",
+            help="Required acknowledgement that the assessment runtime has terminated.",
+        )
+        parser.add_argument(
+            "--drain",
+            action="store_true",
+            help="Block new queue claims and wait for the active assessment to finish.",
+        )
+        parser.add_argument("--drain-timeout", type=int, default=300)
+        parser.add_argument("--resume-queue", action="store_true", help="Resume claims after an idle check.")
+        parser.add_argument("--verify-idle", action="store_true", help="Fail unless the global queue is idle.")
 
     def handle(self, *args, **options):
         poll_interval = options["poll_interval"]
@@ -83,18 +100,49 @@ class Command(BaseCommand):
         if options.get("recover_stale_lease", False):
             if not options.get("confirm_worker_stopped", False):
                 raise CommandError("--recover-stale-lease requires --confirm-worker-stopped")
+            if not options.get("confirm_runtime_terminated", False):
+                raise CommandError("--recover-stale-lease requires --confirm-runtime-terminated")
             if verify_running or check_connectivity or expected_revision:
                 raise CommandError("--recover-stale-lease cannot be combined with worker verification options")
             try:
-                recovered = recover_stale_execution_lease(confirmed_worker_stopped=True)
+                recovered = recover_stale_execution_lease(
+                    confirmed_worker_stopped=True,
+                    confirmed_runtime_terminated=True,
+                )
             except ValueError as exc:
                 raise CommandError(str(exc)) from exc
             self.stdout.write(
                 "Recovered stale global queue lease." if recovered else "No stale global queue lease required recovery."
             )
             return
-        if options.get("confirm_worker_stopped", False):
-            raise CommandError("--confirm-worker-stopped is valid only with --recover-stale-lease")
+        if options.get("confirm_worker_stopped", False) or options.get("confirm_runtime_terminated", False):
+            raise CommandError("Recovery confirmations are valid only with --recover-stale-lease")
+        queue_actions = [
+            options.get("drain", False),
+            options.get("resume_queue", False),
+            options.get("verify_idle", False),
+        ]
+        if sum(queue_actions) > 1:
+            raise CommandError("--drain, --resume-queue, and --verify-idle are mutually exclusive")
+        if options.get("drain", False):
+            try:
+                begin_global_queue_drain(timeout_seconds=options.get("drain_timeout", 300))
+            except (TimeoutError, ValueError) as exc:
+                raise CommandError(str(exc)) from exc
+            self.stdout.write("Global assessment queue drained and remains in maintenance mode.")
+            return
+        if options.get("resume_queue", False):
+            try:
+                resume_global_queue()
+            except ValueError as exc:
+                raise CommandError(str(exc)) from exc
+            self.stdout.write("Global assessment queue resumed.")
+            return
+        if options.get("verify_idle", False):
+            if not global_queue_is_idle():
+                raise CommandError("The global assessment queue is not idle.")
+            self.stdout.write("Global assessment queue is idle.")
+            return
         if verify_running:
             self._verify_running_worker(expected_revision)
             return
@@ -124,6 +172,11 @@ class Command(BaseCommand):
                 worker_id = f"{socket.gethostname()[:120]}-{profile[:40]}-connectivity-probe"
         else:
             worker_id = options["worker_id"] or default_worker_id()
+        if not check_connectivity:
+            try:
+                isolate_worker_process_group()
+            except RuntimeError as exc:
+                raise CommandError(str(exc)) from exc
         registration = register_worker(worker_id, status="offline" if check_connectivity else "online")
         capabilities = ", ".join(registration.capabilities) or "none"
         if check_connectivity:

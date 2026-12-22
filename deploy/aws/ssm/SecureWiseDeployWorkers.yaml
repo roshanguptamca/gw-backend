@@ -48,6 +48,11 @@ mainSteps:
             "$work"
           docker tag "$old" securewise-worker:rollback
 
+          if systemctl is-active --quiet securewise-worker; then
+            timeout 700s docker exec --user 10001:10001 securewise-worker \
+              python manage.py securewise_worker --drain --drain-timeout 600
+          fi
+
           rollback() {
             trap - ERR
             set +e
@@ -63,6 +68,8 @@ mainSteps:
             fi
             timeout 120s systemctl start securewise-worker
             systemctl is-active --quiet securewise-worker
+            timeout 60s docker exec --user 10001:10001 securewise-worker \
+              python manage.py securewise_worker --resume-queue
             exit 1
           }
           trap rollback ERR
@@ -123,6 +130,8 @@ mainSteps:
             echo "SecureWise worker did not pass post-restart health verification." >&2
             rollback
           fi
+          timeout 60s docker exec --user 10001:10001 securewise-worker \
+            python manage.py securewise_worker --resume-queue
 
           if [[ -n "$old_revision" ]]; then
             printf '%s\n' "$old_revision" > /opt/securewise/rollback-revision

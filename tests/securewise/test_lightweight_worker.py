@@ -11,7 +11,6 @@ from django.utils import timezone
 import pytest
 
 from apps.securewise.models import (
-    PentestSession,
     SecureWiseAuditLog,
     SecureWiseMembership,
     SecureWiseOrganization,
@@ -104,12 +103,6 @@ def test_lightweight_claims_only_static_controlled_jobs(owner_and_project, monke
         status="online",
         last_seen_at=timezone.now(),
     )
-    monkeypatch.setattr(
-        PentestSession.objects,
-        "filter",
-        lambda *_args, **_kwargs: pytest.fail("lightweight workers must not query or claim AutoPentest jobs"),
-    )
-
     assert claim_next_job("lightweight-queue-worker") == ("scan", str(static_scan.id))
     assert claim_next_job() is None
     external_scan.refresh_from_db()

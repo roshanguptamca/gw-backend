@@ -180,6 +180,7 @@ def inspect_origin(url, *, worker_id):
 
 def execute_public_check(scan, worker_id):
     """Persist metadata only; never generate or auto-resolve security findings."""
+    lease_guard = getattr(scan, "_securewise_lease_guard", lambda: None)
     from apps.securewise.models import (
         SecureWiseAuditLog,
         SecureWiseMembership,
@@ -198,6 +199,7 @@ def execute_public_check(scan, worker_id):
         ).exists()
     ):
         return
+    lease_guard()
     if not SecureWiseScan.objects.filter(id=scan.id, status="worker_claimed").update(
         status="running", started_at=started, progress=0
     ):
@@ -215,11 +217,13 @@ def execute_public_check(scan, worker_id):
         )
         if not membership_allowed or scan.project.organization_id != scan.organization_id:
             raise URLSecurityError("Project access is no longer authorized.")
+        lease_guard()
         result = inspect_origin(scan.target_url, worker_id=worker_id)
     except (URLSecurityError, OSError, http.client.HTTPException, ValueError):
         # Never include arbitrary server headers, bodies or network exception details.
         error = "Public HTTPS metadata could not be collected safely."
     completed = timezone.now()
+    lease_guard()
     if SecureWiseScan.objects.filter(id=scan.id, status="running").update(
         status="failed" if error else "completed_partial",
         progress=100,

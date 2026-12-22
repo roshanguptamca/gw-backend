@@ -28,6 +28,7 @@ class Migration(migrations.Migration):
                 ("fencing_token", models.CharField(blank=True, max_length=64)),
                 ("acquired_at", models.DateTimeField(blank=True, null=True)),
                 ("heartbeat_at", models.DateTimeField(blank=True, null=True)),
+                ("maintenance_mode", models.BooleanField(default=False)),
             ],
             options={
                 "constraints": [

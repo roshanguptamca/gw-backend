@@ -45,6 +45,10 @@ def test_ssm_document_preserves_deployment_path_and_verifies_worker_health():
     assert "docker inspect -f '{{.State.Running}}' securewise-worker" in script
     assert "systemctl disable securewise-website-worker" in script
     assert "systemctl start securewise-worker securewise-website-worker" not in script
+    drain_at = script.index("--drain --drain-timeout 600")
+    stop_at = script.index("systemctl stop securewise-website-worker securewise-worker")
+    assert drain_at < stop_at
+    assert script.count("--resume-queue") == 2
     assert "securewise-worker:rollback" in script
     assert "read_worker_health_report" in script
     assert "--expected-count 1" in script
@@ -176,6 +180,7 @@ if [ "$1" = "tag" ] && [ "$3" = "securewise-worker:local" ]; then
   fi
 fi
 if [ "$1" = "exec" ]; then
+  case "$*" in *--drain*) exit 0 ;; esac
   exit 1
 fi
 exit 0

@@ -474,6 +474,8 @@ class TestDastScanner:
             if command[:3] == ["docker", "version", "--format"]:
                 return MagicMock(returncode=0, stdout="27.0.0", stderr="")
             assert command[:3] == ["docker", "run", "--rm"]
+            assert "com.securewise.assessment=true" in command
+            assert "com.securewise.job-id=scan-12c" in command
             assert any(part.startswith("ghcr.io/zaproxy/zaproxy@sha256:") for part in command)
             assert "http://securewise-runtime-test:8000" in command
             Path(cwd, "zap-report.json").write_text(json.dumps({"site": []}))

@@ -766,6 +766,7 @@ class SecureWiseExecutionLease(models.Model):
     fencing_token = models.CharField(max_length=64, blank=True)
     acquired_at = models.DateTimeField(null=True, blank=True)
     heartbeat_at = models.DateTimeField(null=True, blank=True)
+    maintenance_mode = models.BooleanField(default=False)
 
     class Meta:
         constraints = [
@@ -773,6 +774,39 @@ class SecureWiseExecutionLease(models.Model):
                 condition=models.Q(key="global"),
                 name="sw_execution_lease_global_singleton",
             )
+        ]
+
+
+class SecureWiseAssessmentRuntime(models.Model):
+    """Fenced process/runtime inventory used to prevent unsafe lease recovery."""
+
+    STATUS_CHOICES = [
+        ("starting", "Starting"),
+        ("running", "Running"),
+        ("completed", "Completed"),
+        ("unknown", "Unknown"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    job_type = models.CharField(max_length=20)
+    job_id = models.CharField(max_length=64)
+    worker_id = models.CharField(max_length=200)
+    execution_lease_id = models.CharField(max_length=20, default="global")
+    fencing_token = models.CharField(max_length=64)
+    runtime_type = models.CharField(max_length=32)
+    runtime_name = models.CharField(max_length=120, blank=True)
+    pid = models.PositiveIntegerField(null=True, blank=True)
+    process_group_id = models.PositiveIntegerField(null=True, blank=True)
+    process_start_ticks = models.BigIntegerField(null=True, blank=True)
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default="starting")
+    started_at = models.DateTimeField(auto_now_add=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=("job_type", "job_id", "status"), name="sw_runtime_job_status_idx"),
+            models.Index(fields=("worker_id", "status"), name="sw_runtime_worker_status_idx"),
         ]
 
 

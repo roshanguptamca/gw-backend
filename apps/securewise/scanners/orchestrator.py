@@ -158,8 +158,11 @@ class ScannerOrchestrator:
         """
         from apps.securewise.models import SecureWiseScan, SecureWiseScanEngineResult
 
+        lease_guard = getattr(scan, "_securewise_lease_guard", lambda: None)
+        lease_guard()
         engines = self.resolve_engines(scan, repo_path)
         scan.selected_engines = engines
+        lease_guard()
         scan.save(update_fields=["selected_engines"])
 
         from ..runtime.trust import trusted_runtime_content
@@ -207,6 +210,7 @@ class ScannerOrchestrator:
 
         try:
             for idx, engine_name in enumerate(engines):
+                lease_guard()
                 # Check for cancellation between engines.
                 current_status = SecureWiseScan.objects.filter(id=scan.id).values_list("status", flat=True).first()
                 if current_status == "cancelled":
@@ -214,8 +218,10 @@ class ScannerOrchestrator:
                     break
 
                 scan.status = f"running_{engine_name}"
+                lease_guard()
                 scan.save(update_fields=["status"])
 
+                lease_guard()
                 engine_result = SecureWiseScanEngineResult.objects.create(
                     scan=scan,
                     engine=engine_name,
@@ -243,6 +249,7 @@ class ScannerOrchestrator:
                         engine = engine_cls()
                         if engine_name == "dast" and scan.testing_authorization_id:
                             run_metadata["worker_id"] = getattr(scan, "_securewise_worker_id", "")
+                        lease_guard()
                         result = engine.run(repo_path, str(scan.id), run_metadata)
                 except Exception as exc:  # pragma: no cover - defensive
                     logger.exception("Engine %s failed for scan %s", engine_name, scan.id)
@@ -284,11 +291,13 @@ class ScannerOrchestrator:
                 engine_result.started_at = started
                 engine_result.completed_at = completed
                 engine_result.duration_seconds = duration
+                lease_guard()
                 engine_result.save()
 
                 engine_meta[engine_name] = engine_result.raw_summary
 
                 scan.progress = int(round(((idx + 1) / total) * 100))
+                lease_guard()
                 scan.save(update_fields=["progress"])
         finally:
             if runtime_manager is not None:
@@ -301,6 +310,7 @@ class ScannerOrchestrator:
             self._dedupe_and_collect(finding, all_findings, seen_fingerprints)
 
         scan.status = "normalizing"
+        lease_guard()
         scan.save(update_fields=["status"])
 
         return all_findings, engine_meta, any_failed, any_skipped
@@ -321,6 +331,7 @@ class ScannerOrchestrator:
             return None, metadata
 
         scan.scanner_metadata = {**(scan.scanner_metadata or {}), "discovery": plan.to_dict()}
+        getattr(scan, "_securewise_lease_guard", lambda: None)()
         scan.save(update_fields=["scanner_metadata"])
 
         if not plan.requires_runtime or not plan.can_auto_run:
@@ -338,7 +349,7 @@ class ScannerOrchestrator:
             )
             return plan, metadata
 
-        manager = RuntimeEnvironmentManager()
+        manager = RuntimeEnvironmentManager(assessment_job_id=str(scan.id))
         self._active_runtime_manager = manager
         try:
             runtime_result = manager.try_start(repo_path, plan)

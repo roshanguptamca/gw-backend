@@ -115,8 +115,10 @@ class ContainerScanner(BaseScanner):
     def _build_and_scan(self, repo_path: Path) -> ScannerResult:
         image_tag = f"securewise-scan-tmp:{uuid.uuid4().hex}"
         try:
+            from apps.securewise.runtime.assessment_runtime import docker_assessment_labels
+
             build = subprocess.run(
-                ["docker", "build", "-t", image_tag, str(repo_path)],
+                ["docker", "build", *docker_assessment_labels(), "-t", image_tag, str(repo_path)],
                 capture_output=True,
                 timeout=300,
             )

@@ -16,6 +16,11 @@ from apps.securewise.models import SecureWiseWorkerRegistration, securewise_encr
 from apps.securewise.runtime import worker_images
 
 
+@pytest.fixture(autouse=True)
+def isolate_worker_process_group_mock(monkeypatch):
+    monkeypatch.setattr(securewise_worker, "isolate_worker_process_group", lambda: 1)
+
+
 def test_digest_command_reports_exact_repository_digest(monkeypatch, tmp_path):
     digest = Mock(return_value="a" * 64)
     monkeypatch.setattr(securewise_runtime_digest, "repository_tree_sha256", digest)
@@ -40,7 +45,7 @@ def test_worker_command_rejects_nonpositive_poll_interval():
         securewise_worker.Command(stdout=StringIO(), stderr=StringIO()).handle(poll_interval=0)
 
 
-def test_stale_lease_recovery_requires_explicit_stopped_worker_confirmation(monkeypatch):
+def test_stale_lease_recovery_requires_worker_and_runtime_confirmation(monkeypatch):
     recovery = Mock(return_value=True)
     monkeypatch.setattr(securewise_worker, "recover_stale_execution_lease", recovery)
     command = securewise_worker.Command(stdout=StringIO(), stderr=StringIO())
@@ -53,10 +58,16 @@ def test_stale_lease_recovery_requires_explicit_stopped_worker_confirmation(monk
     }
 
     with pytest.raises(CommandError, match="requires --confirm-worker-stopped"):
-        command.handle(**options, confirm_worker_stopped=False)
+        command.handle(**options, confirm_worker_stopped=False, confirm_runtime_terminated=False)
 
-    command.handle(**options, confirm_worker_stopped=True)
-    recovery.assert_called_once_with(confirmed_worker_stopped=True)
+    with pytest.raises(CommandError, match="requires --confirm-runtime-terminated"):
+        command.handle(**options, confirm_worker_stopped=True, confirm_runtime_terminated=False)
+
+    command.handle(**options, confirm_worker_stopped=True, confirm_runtime_terminated=True)
+    recovery.assert_called_once_with(
+        confirmed_worker_stopped=True,
+        confirmed_runtime_terminated=True,
+    )
 
 
 def test_worker_command_retries_database_connection_without_retrying_a_job(monkeypatch):
