@@ -173,6 +173,24 @@ def test_worker_discovery_never_starts_or_provisions_instances(monkeypatch, tmp_
     assert all("describe-instances" in command for command in seen)
 
 
+def test_proposed_deployment_policy_limits_ssm_to_document_and_worker_tags():
+    policy = json.loads(
+        (REPOSITORY_ROOT / "deploy/aws/iam/SecureWiseRestrictedDeployment.proposed.json").read_text(encoding="utf-8")
+    )
+    statements = {statement["Sid"]: statement for statement in policy["Statement"]}
+    document = statements["UseOnlyDeploymentDocument"]
+    workers = statements["TargetOnlyTaggedWorkers"]
+    assert document["Action"] == workers["Action"] == "ssm:SendCommand"
+    assert document["Resource"].endswith(":document/SecureWiseDeployWorkers")
+    assert workers["Resource"].endswith(":instance/*")
+    assert workers["Condition"]["StringEquals"] == {
+        "ssm:resourceTag/Project": "SecureWise",
+        "ssm:resourceTag/Environment": "production",
+        "ssm:resourceTag/Name": "securewise-prod-worker-01",
+    }
+    assert statements["ReadWorkerAndCommandState"]["Condition"]["StringEquals"]["aws:RequestedRegion"] == "eu-central-1"
+
+
 def test_postgresql_concurrency_job_runs_the_unmodified_global_claim_test():
     workflow = yaml.load(
         (REPOSITORY_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),

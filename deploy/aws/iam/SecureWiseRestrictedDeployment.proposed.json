@@ -1,0 +1,40 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadWorkerAndCommandState",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeInstances",
+        "ec2:DescribeInstanceStatus",
+        "ssm:DescribeInstanceInformation",
+        "ssm:GetCommandInvocation"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "eu-central-1"
+        }
+      }
+    },
+    {
+      "Sid": "UseOnlyDeploymentDocument",
+      "Effect": "Allow",
+      "Action": "ssm:SendCommand",
+      "Resource": "arn:aws:ssm:eu-central-1:825834484046:document/SecureWiseDeployWorkers"
+    },
+    {
+      "Sid": "TargetOnlyTaggedWorkers",
+      "Effect": "Allow",
+      "Action": "ssm:SendCommand",
+      "Resource": "arn:aws:ec2:eu-central-1:825834484046:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "ssm:resourceTag/Project": "SecureWise",
+          "ssm:resourceTag/Environment": "production",
+          "ssm:resourceTag/Name": "securewise-prod-worker-01"
+        }
+      }
+    }
+  ]
+}
