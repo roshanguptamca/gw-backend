@@ -89,6 +89,15 @@ HTTP 503 with `Retry-After: 30` until termination is confirmed. Clients must
 retry with the same idempotency key, preserving the submitted configuration;
 an uncertain EC2 termination must not permit replacement provisioning.
 
+The draft frontend retry sends `Idempotency-Key` on assessment submissions.
+Before rollout, an authorized administrator must verify that the backend CORS
+policy permits that request header and exposes `Retry-After`. The retry uses
+30 seconds when the response header is not exposed. Retry configuration,
+including any credentials, remains in browser memory only; it is not retained
+if the page is reloaded or closed. Durable recovery of an interrupted browser
+session has not been implemented. Do not deploy the draft as a complete
+lifecycle solution.
+
 This deployment integration reuses the existing authenticated API request
 runner and pinned Playwright runner. It does not create workers or cloud
 resources. API/browser capabilities remain unavailable until runtime
