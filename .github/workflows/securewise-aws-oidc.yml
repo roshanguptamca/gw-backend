@@ -18,7 +18,12 @@ jobs:
         with:
           role-to-assume: arn:aws:iam::825834484046:role/SecureWiseGitHubDeployment
           aws-region: eu-central-1
-          allowed-account-ids: '825834484046'
           role-duration-seconds: 900
       - name: Verify AWS identity
-        run: aws sts get-caller-identity
+        run: |
+          set -euo pipefail
+          account=$(aws sts get-caller-identity --query Account --output text)
+          [[ "$account" == 825834484046 ]] || {
+            echo "::error::AWS identity does not match the production account."
+            exit 1
+          }

@@ -1,5 +1,61 @@
 # SecureWise API and browser worker runtime
 
+## Deployment safety status
+
+The GitHub workflow discovers instances in `eu-central-1` using all
+three tags: `Project=SecureWise`, `Environment=production`, and
+`Name=securewise-prod-worker-01`. Multiple matching instances fail closed.
+Automatic and manual deployments defer when no running instance is found;
+manual provisioning and starting stopped instances are not yet implemented.
+
+**Lifecycle limitation:** the owner reports that EventBridge
+Scheduler in the `securewise-workers` group currently calls EC2
+`TerminateInstances` directly approximately 55 minutes after launch using
+`SecureWiseWorkerAutoTermination`. That bypasses queue draining and can
+interrupt an assessment or deployment. The existing-worker workflow does not
+change or verify that schedule and explicitly warns about this risk. A local
+timer cannot prevent an independent schedule from terminating an active instance.
+
+In the separate lifecycle phase, replace the direct termination target with an
+enforced, reviewed termination flow that drains the queue, verifies the
+execution lease and all assessment runtimes, and only then terminates.
+Disable or replace existing direct termination schedules as part of the same
+controlled change; do not rely on heartbeat expiry. A timeout, unreachable
+database, unverified runtime, or failed drain must leave the instance running
+and alert an administrator. This means the one-hour cost target cannot be
+guaranteed when an assessment cannot finish safely. Unexpected Spot
+interruptions must retain the existing fail-closed lease recovery.
+
+The owner supplied the settings for launch template
+`securewise-prod-worker-draft` version 5 and reports that its worker
+bootstrap has not been validated. It does not set the
+`SecureWiseAutoTerminate=true` tag required by the existing termination
+role. Validate the bootstrap, pin the approved version, supply the required
+tag, and verify that a newly launched host cannot consume jobs before its
+safe termination schedule exists. The owner reports no currently active
+termination schedules. No approved termination integration is implemented
+in this phase. Do not launch instances to test it.
+
+The deployment role requires `ec2:DescribeInstances`,
+`ec2:DescribeInstanceStatus`, and `ssm:DescribeInstanceInformation` for
+discovery and readiness, in addition to its existing SSM and STS permissions.
+The owner reports that `ssm:SendCommand` currently names an obsolete
+instance; replace that instance restriction with reviewed restrictions for
+the deployment document and the three worker tags. A proposed replacement
+for the reported deployment role inline policy is available at
+`deploy/aws/iam/SecureWiseRestrictedDeployment.proposed.json`. It covers only
+discovery and the existing deployment document, not provisioning, stopping,
+starting, scheduling, or termination. It has not been applied or tested
+against the production IAM role; review it and verify authorization before
+use. Provisioning, scheduling, and role-passing permissions and their
+resource/tag conditions cannot be determined safely until the launch
+template's worker bootstrap and termination flow are reviewed.
+
+The version-controlled SSM document uses quiet Docker builds to reduce the
+chance that build progress displaces the health report in the bounded SSM
+command output. Review and promote that document version before relying on this
+workflow; changing the GitHub workflow does not update the AWS SSM document.
+
 This deployment integration reuses the existing authenticated API request
 runner and pinned Playwright runner. It does not create workers or cloud
 resources. API/browser capabilities remain unavailable until runtime

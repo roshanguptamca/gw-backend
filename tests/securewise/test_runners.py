@@ -407,6 +407,26 @@ def test_global_queue_drain_blocks_claims_until_explicit_resume(queued_scan):
     assert lease.maintenance_mode is False
 
 
+@pytest.mark.parametrize("status", ["starting", "running", "unknown"])
+def test_global_queue_drain_fails_closed_for_unfinished_runtime(queued_scan, status):
+    runtime = SecureWiseAssessmentRuntime.objects.create(
+        job_type="scan",
+        job_id=str(queued_scan.id),
+        worker_id="runtime-owner",
+        fencing_token="test-token",
+        runtime_type="process",
+        status=status,
+    )
+    with pytest.raises(TimeoutError, match="did not become idle"):
+        begin_global_queue_drain(timeout_seconds=0.01, poll_interval=0.001)
+    assert SecureWiseExecutionLease.objects.get(key="global").maintenance_mode is True
+    with pytest.raises(ValueError, match="Active assessment state"):
+        resume_global_queue()
+    runtime.status = "completed"
+    runtime.save(update_fields=("status",))
+    assert global_queue_is_idle()
+
+
 def test_assessment_runtime_container_is_labeled_for_recovery(monkeypatch):
     calls = []
 

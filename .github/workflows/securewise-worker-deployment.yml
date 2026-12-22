@@ -1,10 +1,12 @@
-name: SecureWise worker deployment
+name: Deploy SecureWise Worker
 on:
+  workflow_dispatch:
   workflow_run:
     workflows: ["Backend CI"]
     types: [completed]
     branches: [main]
 permissions:
+  actions: read
   contents: read
   id-token: write
   deployments: write
@@ -13,19 +15,46 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     environment: Production
-    timeout-minutes: 100
+    timeout-minutes: 130
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: main
           persist-credentials: false
+
+      - name: Verify latest main revision and CI
+        id: revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          revision=$(git rev-parse HEAD)
+          main=$(gh api "repos/$REPOSITORY/commits/main" --jq .sha)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ && "$revision" == "$main" ]] || {
+            echo "::error::Checkout is not the latest main revision."
+            exit 1
+          }
+          gh api "repos/$REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$revision&per_page=100" |
+            jq -e --arg revision "$revision" '
+              [.workflow_runs[] | select(.head_sha == $revision)] |
+              sort_by(.run_number, .run_attempt) | last |
+              .status == "completed" and .conclusion == "success"
+            ' >/dev/null || {
+              echo "::error::The latest main revision has no successful latest push CI run."
+              exit 1
+            }
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
 
       - name: Wait for production backend and database migrations
         env:
-          EXPECTED_REVISION: ${{ github.event.workflow_run.head_sha }}
+          EXPECTED_REVISION: ${{ steps.revision.outputs.revision }}
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
         run: |
           set -euo pipefail
@@ -37,33 +66,91 @@ jobs:
         with:
           role-to-assume: arn:aws:iam::825834484046:role/SecureWiseGitHubDeployment
           aws-region: eu-central-1
-          allowed-account-ids: '825834484046'
           role-duration-seconds: 3600
 
-      - name: Deploy and verify workers
-        shell: bash
-        env:
-          EXPECTED_REVISION: ${{ github.event.workflow_run.head_sha }}
+      - name: Verify AWS account
         run: |
           set -euo pipefail
-          if [[ ! "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Expected worker revision must be a full lowercase Git commit SHA."
+          account=$(aws sts get-caller-identity --query Account --output text)
+          [[ "$account" == 825834484046 ]] || {
+            echo "::error::AWS identity does not match the production account."
             exit 1
-          fi
-          command_id=$(aws ssm send-command --document-name SecureWiseDeployWorkers --instance-ids i-08db39cd134b06ecf --parameters "ExpectedRevision=$EXPECTED_REVISION" --timeout-seconds 3300 --query Command.CommandId --output text)
+          }
+
+      - name: Discover existing worker
+        id: worker
+        env:
+          EXPECTED_REVISION: ${{ steps.revision.outputs.revision }}
+        run: python3 scripts/discover_securewise_worker.py
+
+      - name: Wait for worker readiness
+        if: steps.worker.outputs.instance_id != ''
+        env:
+          INSTANCE_ID: ${{ steps.worker.outputs.instance_id }}
+        run: |
+          set -euo pipefail
+          [[ "$INSTANCE_ID" =~ ^i-[0-9a-f]{8}([0-9a-f]{9})?$ ]]
+          aws ec2 wait instance-status-ok --instance-ids "$INSTANCE_ID"
+          for attempt in $(seq 1 60); do
+            online=$(aws ssm describe-instance-information \
+              --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
+              --query 'InstanceInformationList[0].PingStatus' --output text)
+            [[ "$online" == Online ]] && break
+            sleep 10
+          done
+          [[ "$online" == Online ]] || { echo "::error::Worker SSM agent is not online."; exit 1; }
+
+      - name: Refresh AWS credentials for deployment
+        if: steps.worker.outputs.instance_id != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::825834484046:role/SecureWiseGitHubDeployment
+          aws-region: eu-central-1
+          role-duration-seconds: 3600
+          unset-current-credentials: true
+
+      - name: Deploy and verify workers
+        if: steps.worker.outputs.instance_id != ''
+        shell: bash
+        env:
+          EXPECTED_REVISION: ${{ steps.revision.outputs.revision }}
+          INSTANCE_ID: ${{ steps.worker.outputs.instance_id }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$INSTANCE_ID" =~ ^i-[0-9a-f]{8}([0-9a-f]{9})?$ ]]
+          [[ "$(gh api "repos/$REPOSITORY/commits/main" --jq .sha)" == "$EXPECTED_REVISION" ]] || {
+            echo "::error::Main changed during deployment preparation."
+            exit 1
+          }
+          account=$(aws sts get-caller-identity --query Account --output text)
+          [[ "$account" == 825834484046 ]] || { echo "::error::AWS identity does not match the production account."; exit 1; }
+          echo "::warning::Existing scheduled termination may interrupt assessments; drain-aware termination is not yet implemented."
+          command_id=$(aws ssm send-command --document-name SecureWiseDeployWorkers --instance-ids "$INSTANCE_ID" --parameters "ExpectedRevision=$EXPECTED_REVISION" --timeout-seconds 60 --query Command.CommandId --output text)
           echo "SSM command: $command_id"
-          for attempt in $(seq 1 335); do
-            status=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id i-08db39cd134b06ecf --query Status --output text 2>/dev/null || echo Pending)
+          for attempt in $(seq 1 348); do
+            if status=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id "$INSTANCE_ID" --query Status --output text 2>&1); then
+              :
+            elif [[ "$status" == *InvocationDoesNotExist* ]]; then
+              status=Pending
+            else
+              echo "::error::Unable to read SSM command status: $status"
+              exit 1
+            fi
             case "$status" in
               Success)
-                invocation_output=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id i-08db39cd134b06ecf --query StandardOutputContent --output text)
+                invocation_output=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id "$INSTANCE_ID" --query StandardOutputContent --output text)
                 printf '%s\n' "$invocation_output" |
                   python3 scripts/validate_securewise_worker_health.py --expected-revision "$EXPECTED_REVISION" --expected-count 1
                 {
                   echo "### SecureWise production worker deployment"
+                  echo "- Instance: \`$INSTANCE_ID\`"
                   echo "- Revision: \`$EXPECTED_REVISION\`"
                   echo "- Backend deployment and configured migrations: verified live before SSM"
-                  echo "- Worker deployment: SSM succeeded; exactly one standard worker health report validated"
+                  echo "- Worker deployment: SSM succeeded; one worker health report validated"
+                  echo "- Expected termination: not verified. Existing scheduled termination can interrupt assessments; drain-aware termination remains outstanding."
                 } >>"$GITHUB_STEP_SUMMARY"
                 exit 0
                 ;;
