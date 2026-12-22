@@ -40,7 +40,7 @@ def test_ssm_document_preserves_deployment_path_and_verifies_worker_health():
     assert "flock -n 9" in script
     assert "cd /opt/securewise/gw-backend" in script
     assert "refs/heads/main" in script
-    assert "docker build \\\n" in script
+    assert "docker build --quiet \\\n" in script
     assert '--build-arg "SECUREWISE_WORKER_REVISION=$revision"' in script
     assert "systemctl is-active --quiet securewise-website-egress.service" in script
     assert "docker inspect -f '{{.State.Running}}' securewise-worker" in script
@@ -53,7 +53,7 @@ def test_ssm_document_preserves_deployment_path_and_verifies_worker_health():
     assert "securewise-worker:rollback" in script
     assert "read_worker_health_report" in script
     assert "--expected-count 1" in script
-    assert "timeout 1200s docker build" in script
+    assert "timeout 1200s docker build --quiet" in script
     assert "health_deadline=$((SECONDS + 1000))" in script
     assert (
         'if [[ "$health_verified" != true ]]; then echo "SecureWise worker did not pass '

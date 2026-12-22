@@ -41,7 +41,7 @@ mainSteps:
           }
           trap cleanup EXIT
           git worktree add --detach "$work" "$revision"
-          timeout 1200s docker build \
+          timeout 1200s docker build --quiet \
             --build-arg "SECUREWISE_WORKER_REVISION=$revision" \
             -f "$work/Dockerfile.securewise-worker" \
             -t "securewise-worker:$revision" \
