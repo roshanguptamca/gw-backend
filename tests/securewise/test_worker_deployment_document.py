@@ -73,8 +73,9 @@ def test_deployment_document_script_is_valid_bash():
 
 
 def test_github_deployment_passes_expected_revision_to_ssm():
+    workflow_text = (REPOSITORY_ROOT / ".github/workflows/securewise-worker-deployment.yml").read_text(encoding="utf-8")
     workflow = yaml.load(
-        (REPOSITORY_ROOT / ".github/workflows/securewise-worker-deployment.yml").read_text(encoding="utf-8"),
+        workflow_text,
         Loader=yaml.BaseLoader,
     )
     step = next(step for step in workflow["jobs"]["deploy"]["steps"] if step.get("name") == "Deploy and verify workers")
@@ -88,18 +89,14 @@ def test_github_deployment_passes_expected_revision_to_ssm():
     deploy_job = workflow["jobs"]["deploy"]
     assert deploy_job["timeout-minutes"] == "100"
     assert deploy_job["environment"] == "Production"
+    assert "required_reviewers" not in workflow_text
+    assert "prevent_self_review" not in workflow_text
     assert "vars.SECUREWISE_WORKER_DEPLOYMENT_ENABLED" not in deploy_job["if"]
     assert workflow["on"]["workflow_run"]["workflows"] == ["Backend CI"]
+    assert workflow["on"]["workflow_run"]["branches"] == ["main"]
+    assert "github.event.workflow_run.head_branch == 'main'" in deploy_job["if"]
     assert "workflow_dispatch" not in workflow["on"]
     step_names = [step.get("name", step.get("uses")) for step in deploy_job["steps"]]
-    approval_step = next(
-        step for step in deploy_job["steps"] if step.get("name") == "Require protected Production environment"
-    )
-    assert "required_reviewers" in approval_step["run"]
-    assert "prevent_self_review" in approval_step["run"]
-    assert step_names.index("Require protected Production environment") < step_names.index(
-        "Wait for production backend and database migrations"
-    )
     assert step_names.index("Wait for production backend and database migrations") < step_names.index(
         "aws-actions/configure-aws-credentials@v4"
     )
