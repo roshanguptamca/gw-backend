@@ -18,6 +18,7 @@ from django.utils import timezone
 
 from apps.securewise.models import (
     PentestSession,
+    SecureWiseAssessmentRuntime,
     SecureWiseExecutionLease,
     SecureWiseMembership,
     SecureWiseScan,
@@ -608,6 +609,8 @@ def global_queue_is_idle() -> bool:
         return False
     if PentestSession.objects.filter(status__in=("worker_claimed", "running")).exists():
         return False
+    if SecureWiseAssessmentRuntime.objects.exclude(status="completed").exists():
+        return False
     return not SecureWiseWorkerRegistration.objects.filter(active_job_id__gt="").exists()
 
 
@@ -731,7 +734,6 @@ def _refresh_job_lease(
 
 
 def _assessment_runtime_terminated(registration, job_id: str) -> bool:
-    from apps.securewise.models import SecureWiseAssessmentRuntime
     from apps.securewise.runtime.assessment_runtime import process_group_is_terminated
 
     runtimes = SecureWiseAssessmentRuntime.objects.filter(job_id=job_id)

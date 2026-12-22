@@ -8,22 +8,37 @@ three tags: `Project=SecureWise`, `Environment=production`, and
 Automatic deployments defer when no running instance is found; manual
 provisioning and starting stopped instances are not yet implemented.
 
-Deployment is deliberately blocked until the existing one-hour termination
-mechanism is inspected and made to drain and verify the global queue before
-termination. A local timer alone cannot prevent an independent AWS role from
-terminating an active instance. Inspect the existing termination role and
-launch template version 5, pin an independently verified version, and
-integrate the actual termination mechanism before removing this block. Spot
-interruptions must retain the existing fail-closed lease recovery. Do not
-launch instances to test this draft.
+Deployment is deliberately blocked. The owner reports that EventBridge
+Scheduler in the `securewise-workers` group currently calls EC2
+`TerminateInstances` directly approximately 55 minutes after launch using
+`SecureWiseWorkerAutoTermination`. That bypasses queue draining. A local
+timer cannot prevent this independent schedule from terminating an active
+instance.
+
+Before removing the block, replace the direct termination target with an
+enforced, reviewed termination flow that drains the queue, verifies the
+execution lease and all assessment runtimes, and only then terminates.
+Disable or replace existing direct termination schedules as part of the same
+controlled change; do not rely on heartbeat expiry. A timeout, unreachable
+database, unverified runtime, or failed drain must leave the instance running
+and alert an administrator. This means the one-hour cost target cannot be
+guaranteed when an assessment cannot finish safely. Unexpected Spot
+interruptions must retain the existing fail-closed lease recovery.
+
+Inspect launch template version 5, pin an independently verified version,
+and verify that a newly launched host cannot consume jobs before its safe
+termination schedule exists. No approved termination integration is
+implemented in this draft. Do not launch instances to test it.
 
 The deployment role requires `ec2:DescribeInstances`,
 `ec2:DescribeInstanceStatus`, and `ssm:DescribeInstanceInformation` for
 discovery and readiness, in addition to its existing SSM and STS permissions.
-These are candidates, not a confirmed IAM delta: inspect the existing role
-first. Provisioning permissions and their resource/tag conditions cannot be
-determined safely until the verified launch template and lifecycle are
-reviewed.
+The owner reports that `ssm:SendCommand` currently names an obsolete
+instance; replace that instance restriction with reviewed restrictions for
+the deployment document and the three worker tags. These are candidates, not
+a confirmed IAM delta. Provisioning, scheduling, and role-passing permissions
+and their resource/tag conditions cannot be determined safely until the
+verified launch template and termination flow are reviewed.
 
 This deployment integration reuses the existing authenticated API request
 runner and pinned Playwright runner. It does not create workers or cloud
