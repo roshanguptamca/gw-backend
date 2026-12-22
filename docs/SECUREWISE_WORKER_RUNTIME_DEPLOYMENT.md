@@ -94,10 +94,12 @@ The draft frontend retry sends `Idempotency-Key` on assessment submissions.
 Before rollout, an authorized administrator must verify that the backend CORS
 policy permits that request header and exposes `Retry-After`. The retry uses
 30 seconds when the response header is not exposed. Retry configuration,
-including any credentials, remains in browser memory only; it is not retained
-if the page is reloaded or closed. Durable recovery of an interrupted browser
-session has not been implemented. Do not deploy the draft as a complete
-lifecycle solution.
+including any credentials, remains in browser memory only. The draft frontend
+can restore body-free start and retry actions after a reload using only the
+resource URL and idempotency key in session storage. It cannot restore a
+credential-bearing or other body-bearing submission after a reload or a
+closed tab. Durable recovery of those submissions has not been implemented.
+Do not deploy the draft as a complete lifecycle solution.
 
 This deployment integration reuses the existing authenticated API request
 runner and pinned Playwright runner. It does not create workers or cloud

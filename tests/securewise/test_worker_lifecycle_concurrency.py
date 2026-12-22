@@ -13,8 +13,14 @@ from apps.securewise.models import (
     SecureWiseProject,
     SecureWiseScan,
     SecureWiseWorkerLifecycle,
+    SecureWiseWorkerProvisioningRequest,
 )
-from apps.securewise.services.worker_lifecycle import LifecycleBlocked, begin_idle_drain, record_submission
+from apps.securewise.services.worker_lifecycle import (
+    LifecycleBlocked,
+    begin_idle_drain,
+    record_queued_assessment,
+    record_submission,
+)
 
 pytestmark = [
     pytest.mark.django_db(transaction=True),
@@ -46,6 +52,7 @@ def test_submission_racing_idle_drain_cannot_leave_queued_work_blocked(django_us
             with transaction.atomic():
                 record_submission()
                 SecureWiseScan.objects.filter(pk=scan.pk).update(status="queued")
+                record_queued_assessment()
         finally:
             close_old_connections()
 
@@ -72,3 +79,40 @@ def test_submission_racing_idle_drain_cannot_leave_queued_work_blocked(django_us
     assert lifecycle.state == "running"
     assert lifecycle.idle_since is None
     assert not lease.maintenance_mode
+    assert SecureWiseWorkerProvisioningRequest.objects.count() == 1
+
+
+def test_concurrent_queue_submissions_share_one_provisioning_request(django_user_model):
+    user = django_user_model.objects.create_user(username="provisioning-race")
+    organization = SecureWiseOrganization.objects.create(name="Provisioning", slug="provisioning", owner=user)
+    project = SecureWiseProject.objects.create(
+        name="Provisioning", slug="provisioning", organization=organization, created_by=user
+    )
+    SecureWiseExecutionLease.objects.create(key="global")
+    SecureWiseWorkerLifecycle.objects.create(key="global")
+    barrier = Barrier(2, timeout=10)
+
+    def submit():
+        close_old_connections()
+        try:
+            barrier.wait()
+            with transaction.atomic():
+                record_submission()
+                SecureWiseScan.objects.create(
+                    organization_id=organization.pk,
+                    project_id=project.pk,
+                    scan_type="sast",
+                    status="queued",
+                    triggered_by_id=user.pk,
+                )
+                record_queued_assessment()
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(submit), executor.submit(submit)]
+        for future in futures:
+            future.result(timeout=20)
+
+    assert SecureWiseScan.objects.filter(status="queued").count() == 2
+    assert SecureWiseWorkerProvisioningRequest.objects.count() == 1
