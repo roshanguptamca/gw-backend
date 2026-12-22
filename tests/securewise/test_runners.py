@@ -5,11 +5,11 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from types import SimpleNamespace
 
+from django.db import connection
 from django.utils import timezone
 
 import pytest
@@ -155,6 +155,9 @@ def test_worker_slot_allows_only_one_active_job(queued_scan):
 
 
 def test_global_queue_slot_serializes_different_workers(queued_scan):
+    if os.environ.get("SECUREWISE_REQUIRE_POSTGRESQL_TEST") == "1":
+        assert connection.vendor == "postgresql"
+
     next_scan = SecureWiseScan.objects.create(
         organization=queued_scan.organization,
         project=queued_scan.project,
@@ -194,6 +197,9 @@ def test_global_queue_slot_serializes_different_workers(queued_scan):
 
 @pytest.mark.django_db(transaction=True)
 def test_two_workers_starting_together_claim_at_most_one_assessment(queued_scan):
+    if os.environ.get("SECUREWISE_REQUIRE_POSTGRESQL_TEST") == "1":
+        assert connection.vendor == "postgresql"
+
     next_scan = SecureWiseScan.objects.create(
         organization=queued_scan.organization,
         project=queued_scan.project,
@@ -214,19 +220,11 @@ def test_two_workers_starting_together_claim_at_most_one_assessment(queued_scan)
     start = threading.Barrier(2)
 
     def claim(worker_id):
-        from django.db import OperationalError, close_old_connections
+        from django.db import close_old_connections
 
         close_old_connections()
         start.wait()
-        for attempt in range(4):
-            try:
-                result = claim_next_job(worker_id)
-                break
-            except OperationalError:
-                close_old_connections()
-                if attempt == 3:
-                    raise
-                time.sleep(0.01)
+        result = claim_next_job(worker_id)
         close_old_connections()
         return result
 

@@ -111,6 +111,52 @@ jobs:
           thresholdModified: 0.80
         continue-on-error: true   # don't fail if comment post fails
 
+  postgres-concurrency:
+    name: PostgreSQL lease concurrency integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: guidewisey_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d guidewisey_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      ENV: PROD
+      DB_ENGINE: postgresql
+      DB_HOST: 127.0.0.1
+      DB_PORT: "5432"
+      DB_NAME: guidewisey_test
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_SSLMODE: disable
+      FUTUREWISE_DISABLE_SCHEDULER: "true"
+      SECUREWISE_REQUIRE_POSTGRESQL_TEST: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run global lease concurrency test on PostgreSQL
+        run: >-
+          python -m pytest
+          tests/securewise/test_runners.py::test_two_workers_starting_together_claim_at_most_one_assessment
+          tests/securewise/test_runners.py::test_global_queue_slot_serializes_different_workers
+          -v --tb=short -p no:cacheprovider
+
   # ── 3. Django deploy check ───────────────────────────────────────────────
   django-check:
     name: Django system check

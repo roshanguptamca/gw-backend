@@ -12,7 +12,7 @@ import uuid
 from datetime import timedelta
 from pathlib import Path
 
-from django.db import DatabaseError, close_old_connections, transaction
+from django.db import DatabaseError, close_old_connections, connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -65,6 +65,7 @@ _SCAN_ACTIVE_STATUSES = (
     "running_dast",
     "normalizing",
 )
+_SQLITE_GLOBAL_CLAIM_LOCK = threading.Lock()
 
 
 class ExecutionLeaseLost(RuntimeError):
@@ -302,6 +303,14 @@ STALE_EXECUTION_MESSAGE = "Worker lease expired during execution; manual retry i
 
 def claim_next_job(worker_id: str = "") -> tuple[str, str] | None:
     """Atomically claim the oldest queued job behind the global execution slot."""
+    if connection.vendor == "sqlite":
+        # SQLite ignores select_for_update; serialize same-process claimers to avoid shared-cache lock upgrades.
+        with _SQLITE_GLOBAL_CLAIM_LOCK:
+            return _claim_next_job_transaction(worker_id)
+    return _claim_next_job_transaction(worker_id)
+
+
+def _claim_next_job_transaction(worker_id: str) -> tuple[str, str] | None:
     now = timezone.now()
     with transaction.atomic():
         lease, _ = SecureWiseExecutionLease.objects.select_for_update().get_or_create(key="global")

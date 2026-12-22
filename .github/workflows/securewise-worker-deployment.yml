@@ -4,35 +4,56 @@ on:
     workflows: ["Backend CI"]
     types: [completed]
     branches: [main]
-  workflow_dispatch:
 permissions:
   contents: read
   id-token: write
+  deployments: write
 concurrency:
   group: securewise-aws-production
   cancel-in-progress: false
 jobs:
   deploy:
-    # Fail closed while the cost-controlled worker replacement is not provisioned.
-    # Setting this flag does not create infrastructure or enforce a billing cap.
-    if: vars.SECUREWISE_WORKER_DEPLOYMENT_ENABLED == 'true' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'))
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    environment: Production
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.event.workflow_run.head_sha }}
           persist-credentials: false
+
+      - name: Require protected Production environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPOSITORY/environments/Production" |
+            python3 -c 'import json,sys; rules=json.load(sys.stdin)["protection_rules"]; assert any(rule.get("type") == "required_reviewers" and rule.get("reviewers") and rule.get("prevent_self_review") for rule in rules), "Production must require reviewers and prevent self-review before worker deployment."'
+
+      - name: Wait for production backend and database migrations
+        env:
+          EXPECTED_REVISION: ${{ github.event.workflow_run.head_sha }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+        run: |
+          set -euo pipefail
+          python3 scripts/wait_for_render_deployment.py \
+            --revision "$EXPECTED_REVISION" \
+            --timeout-seconds 2400
+
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::825834484046:role/SecureWiseGitHubDeployment
           aws-region: eu-central-1
           allowed-account-ids: '825834484046'
           role-duration-seconds: 3600
+
       - name: Deploy and verify workers
         shell: bash
         env:
-          EXPECTED_REVISION: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          EXPECTED_REVISION: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           if [[ ! "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
@@ -48,6 +69,12 @@ jobs:
                 invocation_output=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id i-08db39cd134b06ecf --query StandardOutputContent --output text)
                 printf '%s\n' "$invocation_output" |
                   python3 scripts/validate_securewise_worker_health.py --expected-revision "$EXPECTED_REVISION" --expected-count 1
+                {
+                  echo "### SecureWise production worker deployment"
+                  echo "- Revision: \`$EXPECTED_REVISION\`"
+                  echo "- Backend deployment and configured migrations: verified live before SSM"
+                  echo "- Worker deployment: SSM succeeded; exactly one standard worker health report validated"
+                } >>"$GITHUB_STEP_SUMMARY"
                 exit 0
                 ;;
               Pending|InProgress|Delayed|Cancelling) sleep 10 ;;
