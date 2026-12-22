@@ -56,6 +56,39 @@ chance that build progress displaces the health report in the bounded SSM
 command output. Review and promote that document version before relying on this
 workflow; changing the GitHub workflow does not update the AWS SSM document.
 
+### Dedicated provisioning GitHub App
+
+The Phase 2 provisioning integration is incomplete and is not connected to
+assessment submission or worker startup. Its restricted dispatch helper does
+not itself provision an instance or reconcile uncertain dispatches.
+
+For the future event-driven integration, create a separate GitHub App and
+install it on **only** `roshanguptamca/gw-backend`. Grant repository
+**Actions: read and write** and **Metadata: read** only; do not broaden the
+existing read-only repository-scanning app. Disable the webhook if unused.
+Generate a private key and store the following only as protected Render
+backend environment variables:
+
+```text
+SECUREWISE_PROVISIONER_GITHUB_APP_ID
+SECUREWISE_PROVISIONER_GITHUB_INSTALLATION_ID
+SECUREWISE_PROVISIONER_GITHUB_PRIVATE_KEY
+```
+
+The helper requests a short-lived installation token restricted to
+`gw-backend` and dispatches only `securewise-worker-deployment.yml` on
+`main`. AWS authentication remains the existing GitHub Actions OIDC role.
+Do not enable provisioning until the persistent deduplication, termination
+reconciliation, idle scheduler and workflow provisioning paths are complete
+and tested. A network timeout or server error after dispatch is an uncertain
+outcome; do not retry it without reconciling the previous workflow.
+
+When that integration is implemented, a new submission during idle draining
+must cancel shutdown. Once termination is committed, submissions must receive
+HTTP 503 with `Retry-After: 30` until termination is confirmed. Clients must
+retry with the same idempotency key, preserving the submitted configuration;
+an uncertain EC2 termination must not permit replacement provisioning.
+
 This deployment integration reuses the existing authenticated API request
 runner and pinned Playwright runner. It does not create workers or cloud
 resources. API/browser capabilities remain unavailable until runtime
