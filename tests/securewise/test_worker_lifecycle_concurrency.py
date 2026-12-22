@@ -135,6 +135,7 @@ def test_concurrent_workflow_deployments_are_fenced(monkeypatch, same_token):
             expires_at=timezone.now() + timedelta(minutes=5),
             run_id="101",
             run_attempt="1",
+            check_run_id="201",
         ),
     )
     barrier = Barrier(2, timeout=10)
@@ -158,4 +159,43 @@ def test_concurrent_workflow_deployments_are_fenced(monkeypatch, same_token):
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         futures = [executor.submit(begin, "token-1"), executor.submit(begin, "token-1" if same_token else "token-2")]
+        assert sorted(future.result(timeout=20) for future in futures) == [200, 409]
+
+
+def test_concurrent_reconciliation_cannot_reuse_an_aws_token(monkeypatch):
+    monkeypatch.setattr(
+        lifecycle_views,
+        "verify_workflow_token",
+        lambda token, **kwargs: WorkflowIdentity(
+            jti=token,
+            expires_at=timezone.now() + timedelta(minutes=5),
+            run_id="101",
+            run_attempt="1",
+            check_run_id="201",
+        ),
+    )
+    monkeypatch.setattr(lifecycle_views, "assume_inventory_session", lambda token, identity: object())
+    monkeypatch.setattr(lifecycle_views, "reconcile_known_termination", lambda session: "termination_unknown")
+    barrier = Barrier(2, timeout=10)
+
+    def reconcile(token):
+        close_old_connections()
+        try:
+            barrier.wait()
+            return (
+                APIClient()
+                .post(
+                    reverse("sw-worker-lifecycle-workflow"),
+                    {"action": "reconcile_termination"},
+                    format="json",
+                    HTTP_AUTHORIZATION=f"Bearer {token}",
+                    HTTP_X_SECUREWISE_AWS_OIDC_TOKEN="shared-aws-token",
+                )
+                .status_code
+            )
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(reconcile, "token-1"), executor.submit(reconcile, "token-2")]
         assert sorted(future.result(timeout=20) for future in futures) == [200, 409]

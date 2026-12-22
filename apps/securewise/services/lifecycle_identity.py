@@ -10,6 +10,7 @@ from jwt import PyJWKClient, PyJWKClientError
 
 ISSUER = "https://token.actions.githubusercontent.com"
 AUDIENCE = "https://api.guidewisey.com/securewise-worker-lifecycle"
+AWS_AUDIENCE = "sts.amazonaws.com"
 _KEYS = PyJWKClient(f"{ISSUER}/.well-known/jwks", timeout=5)
 _REQUIRED = (
     "iss",
@@ -44,9 +45,10 @@ class WorkflowIdentity:
     expires_at: datetime
     run_id: str
     run_attempt: str
+    check_run_id: str
 
 
-def verify_workflow_token(token: str) -> WorkflowIdentity:
+def verify_workflow_token(token: str, *, audience: str = AUDIENCE) -> WorkflowIdentity:
     if not isinstance(token, str) or not 1 <= len(token) <= 16384:
         raise LifecycleAuthenticationError("Invalid workflow identity.")
     try:
@@ -56,7 +58,7 @@ def verify_workflow_token(token: str) -> WorkflowIdentity:
             signing_key.key,
             algorithms=["RS256"],
             issuer=ISSUER,
-            audience=AUDIENCE,
+            audience=audience,
             options={"require": list(_REQUIRED), "strict_aud": True},
         )
     except PyJWKClientError:
@@ -80,6 +82,13 @@ def verify_workflow_token(token: str) -> WorkflowIdentity:
         or not re.fullmatch(r"[1-9][0-9]{0,31}", claims["run_id"])
         or not isinstance(claims.get("run_attempt"), str)
         or not re.fullmatch(r"[1-9][0-9]{0,15}", claims["run_attempt"])
+        or (
+            claims.get("check_run_id") is not None
+            and (
+                not isinstance(claims["check_run_id"], str)
+                or not re.fullmatch(r"[1-9][0-9]{0,31}", claims["check_run_id"])
+            )
+        )
         or type(claims.get("iat")) is not int
         or type(claims.get("exp")) is not int
         or claims["exp"] - claims["iat"] > 600
@@ -91,4 +100,5 @@ def verify_workflow_token(token: str) -> WorkflowIdentity:
         expires_at=datetime.fromtimestamp(claims["exp"], tz=timezone.utc),
         run_id=claims["run_id"],
         run_attempt=claims["run_attempt"],
+        check_run_id=claims.get("check_run_id") or "",
     )

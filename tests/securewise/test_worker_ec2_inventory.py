@@ -18,6 +18,11 @@ def instance(instance_id=INSTANCE_ID, state="running"):
         "InstanceId": instance_id,
         "State": {"Name": state},
         "Tags": [{"Key": key, "Value": value} for key, value in inventory.TAGS.items()],
+        "LaunchTemplate": {
+            "LaunchTemplateId": inventory.LAUNCH_TEMPLATE_ID,
+            "LaunchTemplateName": "securewise-prod-worker-draft",
+            "Version": "4",
+        },
     }
 
 
@@ -114,6 +119,28 @@ def test_wrong_account_and_invalid_tags_fail_closed():
     untrusted["Tags"] = []
     with pytest.raises(inventory.WorkerInventoryError):
         inventory.inspect_worker_inventory(FakeSession(FakeEC2(pages=[page(untrusted)])))
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        {},
+        {"LaunchTemplateId": "lt-" + "0" * 17, "Version": "4"},
+        {"LaunchTemplateId": inventory.LAUNCH_TEMPLATE_ID, "Version": "6"},
+        {"LaunchTemplateId": inventory.LAUNCH_TEMPLATE_ID, "Version": "4", "LaunchTemplateName": "other"},
+    ],
+)
+def test_unverified_launch_template_fails_closed(template):
+    untrusted = instance()
+    untrusted["LaunchTemplate"] = template
+    with pytest.raises(inventory.WorkerInventoryError):
+        inventory.inspect_worker_inventory(FakeSession(FakeEC2(pages=[page(untrusted)])))
+
+
+def test_version_five_is_identified_without_approving_its_bootstrap():
+    current = instance()
+    current["LaunchTemplate"]["Version"] = "5"
+    assert inventory.inspect_worker_inventory(FakeSession(FakeEC2(pages=[page(current)]))).instance_id == INSTANCE_ID
 
 
 @pytest.mark.django_db

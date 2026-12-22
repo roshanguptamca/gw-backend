@@ -10,8 +10,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt import PyJWKClientError
 from rest_framework.test import APIClient
 
+from apps.securewise import lifecycle_views
 from apps.securewise.models import SecureWiseExecutionLease, SecureWiseLifecycleOperation, SecureWiseWorkerLifecycle
 from apps.securewise.services import lifecycle_identity
+from apps.securewise.services.worker_ec2_inventory import TAGS, WorkerInventoryError
 
 pytestmark = pytest.mark.django_db
 
@@ -51,6 +53,7 @@ def issue_token(signing_key, monkeypatch):
             "event_name": "workflow_dispatch",
             "run_id": "101",
             "run_attempt": "1",
+            "check_run_id": "201",
         }
         claims.update(overrides)
         return jwt.encode(claims, signing_key, algorithm="RS256")
@@ -58,12 +61,13 @@ def issue_token(signing_key, monkeypatch):
     return issue
 
 
-def call(token, body):
+def call(token, body, aws_token=None):
     return APIClient().post(
         reverse("sw-worker-lifecycle-workflow"),
         body,
         format="json",
         HTTP_AUTHORIZATION=f"Bearer {token}",
+        **({"HTTP_X_SECUREWISE_AWS_OIDC_TOKEN": aws_token} if aws_token else {}),
     )
 
 
@@ -137,3 +141,81 @@ def test_deployment_rejects_stale_instance_and_does_not_clear_lease(issue_token)
     lease.refresh_from_db()
     assert lifecycle.state == "draining"
     assert lease.maintenance_mode and lease.job_id == "active"
+
+
+def test_reconciliation_requires_two_tokens_from_the_same_workflow_job(issue_token, monkeypatch):
+    observed = []
+    session = object()
+    monkeypatch.setattr(lifecycle_views, "assume_inventory_session", lambda token, identity: session)
+    monkeypatch.setattr(
+        lifecycle_views, "reconcile_known_termination", lambda value: observed.append(value) or "terminated"
+    )
+    body = {"action": "reconcile_termination"}
+    assert call(issue_token(check_run_id=None), {"action": "status"}).status_code == 200
+    assert call(issue_token(), body).status_code == 401
+    assert call(issue_token(check_run_id=None), body, issue_token(aud="sts.amazonaws.com")).status_code == 401
+    assert call(issue_token(), body, issue_token()).status_code == 401
+    assert call(issue_token(), body, issue_token(aud="sts.amazonaws.com", run_id="102")).status_code == 401
+    assert call(issue_token(), body, issue_token(aud="sts.amazonaws.com", run_attempt="2")).status_code == 401
+    assert call(issue_token(), body, issue_token(aud="sts.amazonaws.com", check_run_id="202")).status_code == 401
+    assert not observed
+    token = issue_token()
+    aws_token = issue_token(aud="sts.amazonaws.com")
+    response = call(token, body, aws_token)
+    assert response.status_code == 200 and response.data == {"state": "terminated"}
+    assert observed == [session]
+    fresh_token = issue_token()
+    assert call(fresh_token, body, aws_token).status_code == 409
+    assert call(fresh_token, {"action": "status"}).status_code == 409
+    assert call(token, body, issue_token(aud="sts.amazonaws.com")).status_code == 409
+
+
+def test_failed_aws_inventory_fails_closed_and_consumes_both_tokens(issue_token, monkeypatch):
+    def unavailable(*args):
+        raise WorkerInventoryError("synthetic-secret")
+
+    monkeypatch.setattr(lifecycle_views, "assume_inventory_session", unavailable)
+    lifecycle = SecureWiseWorkerLifecycle.objects.create(key="global", instance_id=INSTANCE_ID, state="running")
+    lease = SecureWiseExecutionLease.objects.create(
+        key="global", job_id="active-job", worker_id="old-worker", fencing_token="active-fence"
+    )
+    token = issue_token()
+    aws_token = issue_token(aud="sts.amazonaws.com")
+    body = {"action": "reconcile_termination"}
+    response = call(token, body, aws_token)
+    assert response.status_code == 503
+    assert "synthetic-secret" not in str(response.data)
+    lifecycle.refresh_from_db()
+    lease.refresh_from_db()
+    assert lifecycle.state == "termination_unknown" and lease.maintenance_mode
+    assert (lease.job_id, lease.worker_id, lease.fencing_token) == ("active-job", "old-worker", "active-fence")
+    assert call(issue_token(), body, aws_token).status_code == 409
+    assert call(token, {"action": "status"}).status_code == 409
+
+
+def test_reconciliation_checks_aws_and_preserves_a_live_execution_lease(issue_token, monkeypatch):
+    lifecycle = SecureWiseWorkerLifecycle.objects.create(key="global", instance_id=INSTANCE_ID, state="running")
+    lease = SecureWiseExecutionLease.objects.create(
+        key="global", job_id="active-job", worker_id="old-worker", fencing_token="active-fence"
+    )
+    instance = {
+        "InstanceId": INSTANCE_ID,
+        "State": {"Name": "terminated"},
+        "Tags": [{"Key": key, "Value": value} for key, value in TAGS.items()],
+        "LaunchTemplate": {"LaunchTemplateId": "lt-084263eca0ebfea92", "Version": "4"},
+    }
+    ec2 = SimpleNamespace(
+        meta=SimpleNamespace(region_name="eu-central-1"),
+        get_paginator=lambda name: SimpleNamespace(paginate=lambda **kwargs: [{"Reservations": []}]),
+        describe_instances=lambda **kwargs: {"Reservations": [{"Instances": [instance]}]},
+    )
+    sts = SimpleNamespace(get_caller_identity=lambda: {"Account": "825834484046"})
+    session = SimpleNamespace(client=lambda name, **kwargs: ec2 if name == "ec2" else sts)
+    monkeypatch.setattr(lifecycle_views, "assume_inventory_session", lambda token, identity: session)
+    response = call(issue_token(), {"action": "reconcile_termination"}, issue_token(aud="sts.amazonaws.com"))
+    assert response.status_code == 200 and response.data["state"] == "termination_unknown"
+    lifecycle.refresh_from_db()
+    lease.refresh_from_db()
+    assert lifecycle.state == "termination_unknown"
+    assert lease.maintenance_mode
+    assert (lease.job_id, lease.worker_id, lease.fencing_token) == ("active-job", "old-worker", "active-fence")

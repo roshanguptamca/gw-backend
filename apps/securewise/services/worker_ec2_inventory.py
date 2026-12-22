@@ -17,6 +17,8 @@ from apps.securewise.services.worker_lifecycle import LifecycleBlocked, _lock_st
 
 ACCOUNT_ID = "825834484046"
 REGION = "eu-central-1"
+LAUNCH_TEMPLATE_ID = "lt-084263eca0ebfea92"
+KNOWN_TEMPLATE_VERSIONS = {"4", "5"}
 TAGS = {
     "Project": "SecureWise",
     "Environment": "production",
@@ -48,11 +50,16 @@ def _verified(instance, allowed_states):
     state = instance["State"]["Name"]
     tags = instance.get("Tags", [])
     tag_values = {tag["Key"]: tag["Value"] for tag in tags}
+    template = instance.get("LaunchTemplate", {})
     if (
         not re.fullmatch(r"i-[0-9a-f]{8}(?:[0-9a-f]{9})?", instance_id)
         or state not in allowed_states
         or len(tag_values) != len(tags)
         or any(tag_values.get(key) != value for key, value in TAGS.items())
+        or not isinstance(template, dict)
+        or template.get("LaunchTemplateId") != LAUNCH_TEMPLATE_ID
+        or template.get("Version") not in KNOWN_TEMPLATE_VERSIONS
+        or template.get("LaunchTemplateName", "securewise-prod-worker-draft") != "securewise-prod-worker-draft"
     ):
         raise WorkerInventoryError("EC2 worker identity or ownership could not be verified.")
     return WorkerInventory(instance_id=instance_id, state=state)
@@ -86,6 +93,17 @@ def inspect_worker_inventory(session, previous_instance_id=""):
         return live[0] if live else WorkerInventory(instance_id="", state="absent_unverified")
     except (BotoCoreError, ClientError, KeyError, TypeError, ValueError):
         raise WorkerInventoryError("AWS worker inventory could not be verified.") from None
+
+
+def cordon_uncertain_inventory():
+    """Block claims without releasing a lease when a recorded worker cannot be verified."""
+    with transaction.atomic():
+        lease, lifecycle = _lock_state()
+        if lifecycle.instance_id and lifecycle.state in {"running", "draining", "terminating", "termination_unknown"}:
+            lifecycle.state = "termination_unknown"
+            lifecycle.save(update_fields=("state", "updated_at"))
+            lease.maintenance_mode = True
+            lease.save(update_fields=("maintenance_mode",))
 
 
 def reconcile_known_termination(session):

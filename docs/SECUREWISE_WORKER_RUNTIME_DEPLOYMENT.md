@@ -49,12 +49,15 @@ grant launching, termination, scheduling, or role passing and is not a
 complete Phase 2 IAM policy.
 
 The draft `worker_ec2_inventory` service checks the AWS account, region,
-worker tags, all inventory pages and an explicitly recorded instance ID.
+worker tags, launch-template ID and known versions 4 or 5, all inventory pages
+and an explicitly recorded instance ID. Recognizing version 5 here does not
+approve its bootstrap for provisioning.
 An absent instance or an AWS not-found error is not treated as proof of
 termination. Reconciliation can cordon claims when a known instance is
 shutting down and record a verified termination without releasing an
-assessment lease; it leaves maintenance mode enabled. These functions are not
-yet connected to dispatch, provisioning, scheduled checks or termination.
+assessment lease; it leaves maintenance mode enabled. When no live instance is
+discovered, the workflow queries this state and reconciles a recorded shutdown
+using EC2 inventory. It still cannot provision, schedule or terminate a worker.
 
 The draft exposes `POST /api/securewise/internal/worker-lifecycle/` for the
 production deployment workflow. It accepts a GitHub Actions OIDC token with
@@ -63,10 +66,45 @@ repository ID `1150020639`, the `securewise-worker-deployment.yml` workflow
 on `refs/heads/main`, and the `Production` environment. Each token is
 single-use; a fresh token is required for every request. Deployment operations
 also require their original run ID, attempt and returned fencing token.
-Responses contain fencing tokens and must not be logged. The API currently
-supports status and deployment fencing only; the deployment workflow does not
-yet use it, and it does not authorize provisioning or termination. It requires
-migration `0025_securewiselifecycleapi` before use.
+Responses contain fencing tokens and must not be logged. The API supports
+status, deployment fencing, and read-only termination reconciliation; it does
+not authorize provisioning or termination. The missing-worker workflow uses
+status and reconciliation, but does not yet acquire the deployment fence.
+It requires migration `0025_securewiselifecycleapi` before use.
+
+For reconciliation, the same GitHub job must supply a second fresh OIDC token
+with audience `sts.amazonaws.com`; both tokens must carry the same `run_id`,
+`run_attempt`, and nonempty `check_run_id`. The backend exchanges it with
+regional STS for the existing `SecureWiseGitHubDeployment` role and applies an
+inline session policy allowing only `ec2:DescribeInstances` in `eu-central-1`.
+It verifies account, role session and instance identity before using EC2 data.
+Render needs outbound HTTPS access to GitHub's OIDC JWKS, regional STS and EC2
+endpoints. Do not log either OIDC token or the
+`X-SecureWise-AWS-OIDC-Token` header. The role trust policy must allow the
+production environment subject and `sts.amazonaws.com` audience; the role's
+effective permissions must allow `ec2:DescribeInstances`. If GitHub does not
+issue `check_run_id`, reconciliation fails closed.
+
+Before applying the remaining lifecycle infrastructure, inspect these exact
+AWS resources without exposing credentials:
+
+- IAM `GetRole` for `SecureWiseGitHubDeployment`: inspect
+  `AssumeRolePolicyDocument` and `MaxSessionDuration`; use
+  `ListRolePolicies`/`GetRolePolicy` and
+  `ListAttachedRolePolicies`/`GetPolicyVersion` to verify its effective EC2 and
+  SSM permissions and any permissions boundary.
+- EC2 `DescribeLaunchTemplateVersions` for
+  `lt-084263eca0ebfea92`, version `5`: independently review the decoded
+  `LaunchTemplateData.UserData`, its SHA-256, and whether startup prevents
+  worker claims until fencing and readiness checks succeed. Do not copy
+  bootstrap secrets into tickets, logs or source control.
+- SSM `DescribeDocument` and `GetDocument` for `SecureWiseDeployWorkers`:
+  inspect the active numeric version, hash and content before modifying its
+  deployment-lock coordination.
+- EventBridge Scheduler `ListSchedules` in group `securewise-workers`, followed
+  by `GetSchedule` for each matching schedule: inspect `State`,
+  `ScheduleExpression`, `FlexibleTimeWindow`, `Target.Arn`, `Target.RoleArn`
+  and `Target.Input` so direct EC2 termination can be replaced safely.
 
 The deployment role requires `ec2:DescribeInstances`,
 `ec2:DescribeInstanceStatus`, and `ssm:DescribeInstanceInformation` for
