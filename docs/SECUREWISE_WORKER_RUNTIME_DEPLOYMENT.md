@@ -51,8 +51,10 @@ complete Phase 2 IAM policy.
 The draft `worker_ec2_inventory` service checks the AWS account, region,
 worker tags, all inventory pages and an explicitly recorded instance ID.
 An absent instance or an AWS not-found error is not treated as proof of
-termination. This read-only check does not update lifecycle state and is not
-yet connected to dispatch, provisioning or termination.
+termination. Reconciliation can cordon claims when a known instance is
+shutting down and record a verified termination without releasing an
+assessment lease; it leaves maintenance mode enabled. These functions are not
+yet connected to dispatch, provisioning, scheduled checks or termination.
 
 The deployment role requires `ec2:DescribeInstances`,
 `ec2:DescribeInstanceStatus`, and `ssm:DescribeInstanceInformation` for

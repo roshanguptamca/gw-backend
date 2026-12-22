@@ -5,8 +5,15 @@ Inventory does not authorize provisioning, lease release, or termination.
 
 import re
 from dataclasses import dataclass
+from datetime import timedelta
+
+from django.db import transaction
+from django.utils import timezone
 
 from botocore.exceptions import BotoCoreError, ClientError
+
+from apps.securewise.models import SecureWiseAssessmentRuntime, SecureWiseWorkerLifecycle, SecureWiseWorkerRegistration
+from apps.securewise.services.worker_lifecycle import LifecycleBlocked, _lock_state
 
 ACCOUNT_ID = "825834484046"
 REGION = "eu-central-1"
@@ -79,3 +86,42 @@ def inspect_worker_inventory(session, previous_instance_id=""):
         return live[0] if live else WorkerInventory(instance_id="", state="absent_unverified")
     except (BotoCoreError, ClientError, KeyError, TypeError, ValueError):
         raise WorkerInventoryError("AWS worker inventory could not be verified.") from None
+
+
+def reconcile_known_termination(session):
+    """Reconcile a recorded EC2 shutdown without releasing the global lease."""
+    snapshot = (
+        SecureWiseWorkerLifecycle.objects.filter(key="global")
+        .values("state", "instance_id", "transition_token", "deployment_token")
+        .first()
+    )
+    if (
+        snapshot is None
+        or snapshot["state"] not in {"running", "draining", "terminating", "termination_unknown"}
+        or not snapshot["instance_id"]
+    ):
+        raise LifecycleBlocked("A recorded worker shutdown cannot be reconciled.")
+    observed = inspect_worker_inventory(session, snapshot["instance_id"])
+    if observed.state not in {"shutting-down", "terminated"}:
+        raise LifecycleBlocked("EC2 has not confirmed that the recorded worker is shutting down.")
+    with transaction.atomic():
+        lease, lifecycle = _lock_state()
+        if any(getattr(lifecycle, field) != value for field, value in snapshot.items()):
+            raise LifecycleBlocked("Worker lifecycle changed during EC2 reconciliation.")
+        lifecycle.state = "termination_unknown"
+        lease.maintenance_mode = True
+        if (
+            observed.state == "terminated"
+            and not lease.job_id
+            and not lifecycle.deployment_token
+            and not SecureWiseAssessmentRuntime.objects.exclude(status="completed").exists()
+            and not SecureWiseWorkerRegistration.objects.filter(active_job_id__gt="").exists()
+            and not SecureWiseWorkerRegistration.objects.filter(
+                status__in=("online", "draining"),
+                last_seen_at__gte=timezone.now() - timedelta(seconds=45),
+            ).exists()
+        ):
+            lifecycle.state = "terminated"
+        lifecycle.save(update_fields=("state", "updated_at"))
+        lease.save(update_fields=("maintenance_mode",))
+        return lifecycle.state

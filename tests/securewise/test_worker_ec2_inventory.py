@@ -1,9 +1,13 @@
 from types import SimpleNamespace
 
+from django.utils import timezone
+
 import pytest
 from botocore.exceptions import ClientError
 
+from apps.securewise.models import SecureWiseExecutionLease, SecureWiseWorkerLifecycle, SecureWiseWorkerRegistration
 from apps.securewise.services import worker_ec2_inventory as inventory
+from apps.securewise.services.worker_lifecycle import LifecycleBlocked
 
 INSTANCE_ID = "i-" + "a" * 17
 OTHER_ID = "i-" + "b" * 17
@@ -110,3 +114,69 @@ def test_wrong_account_and_invalid_tags_fail_closed():
     untrusted["Tags"] = []
     with pytest.raises(inventory.WorkerInventoryError):
         inventory.inspect_worker_inventory(FakeSession(FakeEC2(pages=[page(untrusted)])))
+
+
+@pytest.mark.django_db
+def test_confirmed_termination_cordons_claims_without_releasing_lease():
+    lifecycle = SecureWiseWorkerLifecycle.objects.create(
+        key="global", instance_id=INSTANCE_ID, state="terminating", transition_token="transition"
+    )
+    lease = SecureWiseExecutionLease.objects.create(key="global", maintenance_mode=True)
+    session = FakeSession(FakeEC2(previous=[instance(state="terminated")]))
+    assert inventory.reconcile_known_termination(session) == "terminated"
+    lifecycle.refresh_from_db()
+    lease.refresh_from_db()
+    assert lifecycle.state == "terminated"
+    assert lease.maintenance_mode
+
+
+@pytest.mark.django_db
+def test_terminated_instance_does_not_release_an_active_fenced_lease():
+    lifecycle = SecureWiseWorkerLifecycle.objects.create(key="global", instance_id=INSTANCE_ID, state="running")
+    lease = SecureWiseExecutionLease.objects.create(
+        key="global", job_id="job", job_type="scan", worker_id="old-worker", fencing_token="old-fence"
+    )
+    session = FakeSession(FakeEC2(previous=[instance(state="terminated")]))
+    assert inventory.reconcile_known_termination(session) == "termination_unknown"
+    lifecycle.refresh_from_db()
+    lease.refresh_from_db()
+    assert lifecycle.state == "termination_unknown"
+    assert lease.maintenance_mode
+    assert (lease.job_id, lease.worker_id, lease.fencing_token) == ("job", "old-worker", "old-fence")
+
+
+@pytest.mark.django_db
+def test_unexpected_spot_shutdown_blocks_claims():
+    lifecycle = SecureWiseWorkerLifecycle.objects.create(key="global", instance_id=INSTANCE_ID, state="running")
+    SecureWiseExecutionLease.objects.create(key="global")
+    current = instance(state="shutting-down")
+    session = FakeSession(FakeEC2(pages=[page(current)], previous=[current]))
+    assert inventory.reconcile_known_termination(session) == "termination_unknown"
+    lifecycle.refresh_from_db()
+    assert lifecycle.state == "termination_unknown"
+    assert SecureWiseExecutionLease.objects.get(key="global").maintenance_mode
+
+
+@pytest.mark.django_db
+def test_fresh_worker_blocks_termination_confirmation():
+    SecureWiseWorkerLifecycle.objects.create(key="global", instance_id=INSTANCE_ID, state="terminating")
+    SecureWiseExecutionLease.objects.create(key="global", maintenance_mode=True)
+    SecureWiseWorkerRegistration.objects.create(worker_id="live-worker", status="online", last_seen_at=timezone.now())
+    session = FakeSession(FakeEC2(previous=[instance(state="terminated")]))
+    assert inventory.reconcile_known_termination(session) == "termination_unknown"
+
+
+@pytest.mark.django_db
+def test_changed_lifecycle_rejects_stale_aws_observation(monkeypatch):
+    lifecycle = SecureWiseWorkerLifecycle.objects.create(key="global", instance_id=INSTANCE_ID, state="draining")
+    SecureWiseExecutionLease.objects.create(key="global", maintenance_mode=True)
+
+    def observe(*args):
+        SecureWiseWorkerLifecycle.objects.filter(pk=lifecycle.pk).update(state="running")
+        return inventory.WorkerInventory(INSTANCE_ID, "terminated")
+
+    monkeypatch.setattr(inventory, "inspect_worker_inventory", observe)
+    with pytest.raises(LifecycleBlocked, match="changed"):
+        inventory.reconcile_known_termination(FakeSession(FakeEC2()))
+    lifecycle.refresh_from_db()
+    assert lifecycle.state == "running"
