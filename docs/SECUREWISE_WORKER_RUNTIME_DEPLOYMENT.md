@@ -2,20 +2,21 @@
 
 ## Deployment safety status
 
-The draft GitHub workflow discovers instances in `eu-central-1` using all
+The GitHub workflow discovers instances in `eu-central-1` using all
 three tags: `Project=SecureWise`, `Environment=production`, and
 `Name=securewise-prod-worker-01`. Multiple matching instances fail closed.
-Automatic deployments defer when no running instance is found; manual
-provisioning and starting stopped instances are not yet implemented.
+Automatic and manual deployments defer when no running instance is found;
+manual provisioning and starting stopped instances are not yet implemented.
 
-Deployment is deliberately blocked. The owner reports that EventBridge
+**Lifecycle limitation:** the owner reports that EventBridge
 Scheduler in the `securewise-workers` group currently calls EC2
 `TerminateInstances` directly approximately 55 minutes after launch using
-`SecureWiseWorkerAutoTermination`. That bypasses queue draining. A local
-timer cannot prevent this independent schedule from terminating an active
-instance.
+`SecureWiseWorkerAutoTermination`. That bypasses queue draining and can
+interrupt an assessment or deployment. The existing-worker workflow does not
+change or verify that schedule and explicitly warns about this risk. A local
+timer cannot prevent an independent schedule from terminating an active instance.
 
-Before removing the block, replace the direct termination target with an
+In the separate lifecycle phase, replace the direct termination target with an
 enforced, reviewed termination flow that drains the queue, verifies the
 execution lease and all assessment runtimes, and only then terminates.
 Disable or replace existing direct termination schedules as part of the same
@@ -33,7 +34,7 @@ role. Validate the bootstrap, pin the approved version, supply the required
 tag, and verify that a newly launched host cannot consume jobs before its
 safe termination schedule exists. The owner reports no currently active
 termination schedules. No approved termination integration is implemented
-in this draft. Do not launch instances to test it.
+in this phase. Do not launch instances to test it.
 
 The deployment role requires `ec2:DescribeInstances`,
 `ec2:DescribeInstanceStatus`, and `ssm:DescribeInstanceInformation` for

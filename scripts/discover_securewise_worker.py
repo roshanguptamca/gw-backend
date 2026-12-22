@@ -47,10 +47,11 @@ def main():
     if not instance_id:
         print(f"::notice::{message}")
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
-            summary.write(f"### SecureWise worker deployment deferred\n\n{message}\n")
-        if os.environ.get("DEPLOYMENT_EVENT") == "workflow_dispatch":
-            print("::error::Manual provisioning is unavailable until the approved lifecycle is configured.")
-            return 1
+            summary.write(
+                f"### SecureWise worker deployment deferred\n\n{message}\n"
+                "Only an existing running worker can be deployed; starting or provisioning workers is not enabled.\n"
+                f"Intended revision: `{os.environ['EXPECTED_REVISION']}`. Worker health was not checked.\n"
+            )
         return 0
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         output.write(f"instance_id={instance_id}\n")

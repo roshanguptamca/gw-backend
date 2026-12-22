@@ -82,12 +82,12 @@ def test_github_deployment_passes_expected_revision_to_ssm():
 
     assert '[[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]' in step["run"]
     assert '--parameters "ExpectedRevision=$EXPECTED_REVISION"' in step["run"]
-    assert "--timeout-seconds 3300" in step["run"]
-    assert "seq 1 335" in step["run"]
+    assert "--timeout-seconds 60" in step["run"]
+    assert "seq 1 348" in step["run"]
     assert "validate_securewise_worker_health.py --expected-revision" in step["run"]
     assert "--expected-count 1" in step["run"]
     deploy_job = workflow["jobs"]["deploy"]
-    assert deploy_job["timeout-minutes"] == "100"
+    assert deploy_job["timeout-minutes"] == "130"
     assert deploy_job["environment"] == "Production"
     assert "required_reviewers" not in workflow_text
     assert "prevent_self_review" not in workflow_text
@@ -116,15 +116,18 @@ def test_github_deployment_passes_expected_revision_to_ssm():
     assert aws_step["with"]["aws-region"] == "eu-central-1"
     assert "allowed-account-ids" not in aws_step["with"]
     assert step_names.index("Verify AWS account") < step_names.index("Discover existing worker")
-    assert step_names.index("Discover existing worker") < step_names.index("Require verified safe termination")
-    assert step_names.index("Require verified safe termination") < step_names.index("Deploy and verify workers")
-    assert (
-        "exit 1"
-        in next(step for step in deploy_job["steps"] if step.get("name") == "Require verified safe termination")["run"]
+    assert step_names.index("Discover existing worker") < step_names.index("Wait for worker readiness")
+    assert step_names.index("Wait for worker readiness") < step_names.index("Refresh AWS credentials for deployment")
+    assert step_names.index("Refresh AWS credentials for deployment") < step_names.index("Deploy and verify workers")
+    readiness = next(step for step in deploy_job["steps"] if step.get("name") == "Wait for worker readiness")
+    assert "aws ec2 wait instance-status-ok" in readiness["run"]
+    assert "describe-instance-information" in readiness["run"]
+    refreshed = next(
+        step for step in deploy_job["steps"] if step.get("name") == "Refresh AWS credentials for deployment"
     )
-    assert "aws ec2 wait instance-status-ok" in step["run"]
-    assert "describe-instance-information" in step["run"]
+    assert refreshed["with"]["unset-current-credentials"] == "true"
     assert "commits/main" in step["run"]
+    assert "scheduled termination may interrupt assessments" in step["run"]
     ci_step = next(step for step in deploy_job["steps"] if step.get("name") == "Verify latest main revision and CI")
     assert "head_sha=$revision" in ci_step["run"]
     assert '.conclusion == "success"' in ci_step["run"]
@@ -154,6 +157,67 @@ def test_worker_discovery_requires_a_unique_running_instance():
     assert discover_securewise_worker.select_worker({"Reservations": []})[0] is None
 
 
+@pytest.mark.parametrize(
+    ("current_main", "conclusions", "success"),
+    [
+        ("a", ["success"], True),
+        ("b", ["success"], False),
+        ("a", ["success", "failure"], False),
+        ("a", [], False),
+    ],
+)
+def test_revision_gate_requires_latest_main_and_successful_push_ci(tmp_path, current_main, conclusions, success):
+    workflow = yaml.load(
+        (REPOSITORY_ROOT / ".github/workflows/securewise-worker-deployment.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    run = next(
+        step["run"]
+        for step in workflow["jobs"]["deploy"]["steps"]
+        if step.get("name") == "Verify latest main revision and CI"
+    )
+    bin_path = tmp_path / "bin"
+    bin_path.mkdir()
+    stubs = {
+        "git": '#!/bin/sh\nprintf "%s\\n" "$CHECKOUT"\n',
+        "gh": """\
+#!/bin/sh
+case "$*" in *commits/main*) echo "$MAIN" ;; *) printf '%s\\n' "$RUNS" ;; esac
+""",
+    }
+    for name, contents in stubs.items():
+        stub = bin_path / name
+        stub.write_text(contents, encoding="utf-8")
+        stub.chmod(0o755)
+    revision = "a" * 40
+    runs = [
+        {"head_sha": revision, "run_number": n, "run_attempt": 1, "status": "completed", "conclusion": conclusion}
+        for n, conclusion in enumerate(conclusions, start=1)
+    ]
+    output = tmp_path / "output"
+    result = subprocess.run(
+        ["bash", "-c", run],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+        env={
+            **os.environ,
+            "PATH": f"{bin_path}:{os.environ['PATH']}",
+            "CHECKOUT": revision,
+            "MAIN": current_main * 40,
+            "RUNS": json.dumps({"workflow_runs": runs}),
+            "REPOSITORY": "example/repo",
+            "GITHUB_OUTPUT": str(output),
+        },
+    )
+    assert (result.returncode == 0) is success
+    if success:
+        assert output.read_text(encoding="utf-8") == f"revision={revision}\n"
+    else:
+        assert not output.exists()
+
+
 def test_worker_discovery_never_starts_or_provisions_instances(monkeypatch, tmp_path):
     seen = []
 
@@ -163,14 +227,123 @@ def test_worker_discovery_never_starts_or_provisions_instances(monkeypatch, tmp_
 
     monkeypatch.setattr(discover_securewise_worker.subprocess, "run", describe)
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
-    monkeypatch.setenv("DEPLOYMENT_EVENT", "workflow_run")
+    monkeypatch.setenv("EXPECTED_REVISION", "a" * 40)
     assert discover_securewise_worker.main() == 0
     assert "Name=tag:Project,Values=SecureWise" in seen[0]
     assert "Name=tag:Environment,Values=production" in seen[0]
     assert "Name=tag:Name,Values=securewise-prod-worker-01" in seen[0]
-    monkeypatch.setenv("DEPLOYMENT_EVENT", "workflow_dispatch")
-    assert discover_securewise_worker.main() == 1
+    assert "deployment deferred" in (tmp_path / "summary").read_text()
     assert all("describe-instances" in command for command in seen)
+
+
+@pytest.mark.parametrize(("ssm_status", "success"), [("Online", True), ("ConnectionLost", False)])
+def test_readiness_waits_for_ec2_and_ssm(tmp_path, ssm_status, success):
+    workflow = yaml.load(
+        (REPOSITORY_ROOT / ".github/workflows/securewise-worker-deployment.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    run = next(
+        step["run"] for step in workflow["jobs"]["deploy"]["steps"] if step.get("name") == "Wait for worker readiness"
+    )
+    bin_path = tmp_path / "bin"
+    bin_path.mkdir()
+    aws = bin_path / "aws"
+    aws.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$*" >>"$CALL_LOG"\n'
+        'case "$1 $2" in "ec2 wait") exit 0 ;; '
+        '"ssm describe-instance-information") echo "$SSM_STATUS" ;; *) exit 1 ;; esac\n',
+        encoding="utf-8",
+    )
+    aws.chmod(0o755)
+    sleep = bin_path / "sleep"
+    sleep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sleep.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", run],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+        env={
+            **os.environ,
+            "PATH": f"{bin_path}:{os.environ['PATH']}",
+            "INSTANCE_ID": "i-" + "a" * 17,
+            "SSM_STATUS": ssm_status,
+            "CALL_LOG": str(tmp_path / "calls"),
+        },
+    )
+    assert (result.returncode == 0) is success
+    calls = (tmp_path / "calls").read_text(encoding="utf-8")
+    assert calls.index("ec2 wait") < calls.index("ssm describe-instance-information")
+
+
+@pytest.mark.parametrize(
+    ("account", "status_error", "expected_success", "sent"),
+    [
+        ("825834484046", "", True, True),
+        ("000000000000", "", False, False),
+        ("825834484046", "AccessDenied", False, True),
+    ],
+)
+def test_deployment_script_uses_discovered_instance_and_fails_closed(
+    tmp_path, account, status_error, expected_success, sent
+):
+    workflow = yaml.load(
+        (REPOSITORY_ROOT / ".github/workflows/securewise-worker-deployment.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    steps = workflow["jobs"]["deploy"]["steps"]
+    run = next(step["run"] for step in steps if step.get("name") == "Deploy and verify workers")
+    bin_path = tmp_path / "bin"
+    bin_path.mkdir()
+    stubs = {
+        "gh": '#!/bin/sh\nprintf "%s\\n" "$EXPECTED_REVISION"\n',
+        "aws": """\
+#!/bin/sh
+printf '%s\\n' "$*" >>"$CALL_LOG"
+case "$1 $2" in
+  "sts get-caller-identity") printf '%s\\n' "$ACCOUNT" ;;
+  "ssm send-command") echo command-id ;;
+  "ssm get-command-invocation")
+    if [ -n "$STATUS_ERROR" ]; then echo "$STATUS_ERROR" >&2; exit 1; fi
+    case "$*" in *StandardOutputContent*) echo health-report ;; *) echo Success ;; esac ;;
+  *) exit 1 ;;
+esac
+""",
+        "python3": "#!/bin/sh\ncat >/dev/null\n",
+    }
+    for name, contents in stubs.items():
+        stub = bin_path / name
+        stub.write_text(contents, encoding="utf-8")
+        stub.chmod(0o755)
+    instance_id = "i-" + "a" * 17
+    result = subprocess.run(
+        ["bash", "-c", run],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+        env={
+            **os.environ,
+            "PATH": f"{bin_path}:{os.environ['PATH']}",
+            "EXPECTED_REVISION": "b" * 40,
+            "INSTANCE_ID": instance_id,
+            "REPOSITORY": "example/repo",
+            "ACCOUNT": account,
+            "STATUS_ERROR": status_error,
+            "CALL_LOG": str(tmp_path / "calls"),
+            "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+        },
+    )
+    assert (result.returncode == 0) is expected_success
+    calls = (tmp_path / "calls").read_text(encoding="utf-8")
+    assert ("ssm send-command" in calls) is sent
+    if sent:
+        assert f"--instance-ids {instance_id}" in calls
+    if expected_success:
+        assert "drain-aware termination remains outstanding" in (tmp_path / "summary").read_text()
+    if status_error:
+        assert "Unable to read SSM command status" in result.stdout
 
 
 def test_proposed_deployment_policy_limits_ssm_to_document_and_worker_tags():
@@ -189,6 +362,12 @@ def test_proposed_deployment_policy_limits_ssm_to_document_and_worker_tags():
         "ssm:resourceTag/Name": "securewise-prod-worker-01",
     }
     assert statements["ReadWorkerAndCommandState"]["Condition"]["StringEquals"]["aws:RequestedRegion"] == "eu-central-1"
+    assert set(statements["ReadWorkerAndCommandState"]["Action"]) == {
+        "ec2:DescribeInstances",
+        "ec2:DescribeInstanceStatus",
+        "ssm:DescribeInstanceInformation",
+        "ssm:GetCommandInvocation",
+    }
 
 
 def test_postgresql_concurrency_job_runs_the_unmodified_global_claim_test():
