@@ -36,6 +36,76 @@ safe termination schedule exists. The owner reports no currently active
 termination schedules. No approved termination integration is implemented
 in this phase. Do not launch instances to test it.
 
+`scripts/validate_securewise_launch_template.py` can inspect pinned version 5
+without launching an instance. It requires `ec2:DescribeLaunchTemplateVersions`
+and `SECUREWISE_APPROVED_BOOTSTRAP_SHA256`, the lowercase SHA-256 of bootstrap
+content independently reviewed and approved by the operator. It checks the
+reported instance, network, storage, Spot, metadata and tag configuration, and
+does not print user data. The digest is not yet configured or approved, and
+this standalone check is not yet connected to a provisioning workflow.
+The incremental read-only permission is specified in
+`deploy/aws/iam/SecureWiseLifecycleTemplateRead.proposed.json`. It does not
+grant launching, termination, scheduling, or role passing and is not a
+complete Phase 2 IAM policy.
+
+The draft `worker_ec2_inventory` service checks the AWS account, region,
+worker tags, launch-template ID and known versions 4 or 5, all inventory pages
+and an explicitly recorded instance ID. Recognizing version 5 here does not
+approve its bootstrap for provisioning.
+An absent instance or an AWS not-found error is not treated as proof of
+termination. Reconciliation can cordon claims when a known instance is
+shutting down and record a verified termination without releasing an
+assessment lease; it leaves maintenance mode enabled. When no live instance is
+discovered, the workflow queries this state and reconciles a recorded shutdown
+using EC2 inventory. It still cannot provision, schedule or terminate a worker.
+
+The draft exposes `POST /api/securewise/internal/worker-lifecycle/` for the
+production deployment workflow. It accepts a GitHub Actions OIDC token with
+audience `https://api.guidewisey.com/securewise-worker-lifecycle`, issued for
+repository ID `1150020639`, the `securewise-worker-deployment.yml` workflow
+on `refs/heads/main`, and the `Production` environment. Each token is
+single-use; a fresh token is required for every request. Deployment operations
+also require their original run ID, attempt and returned fencing token.
+Responses contain fencing tokens and must not be logged. The API supports
+status, deployment fencing, and read-only termination reconciliation; it does
+not authorize provisioning or termination. The missing-worker workflow uses
+status and reconciliation, but does not yet acquire the deployment fence.
+It requires migration `0025_securewiselifecycleapi` before use.
+
+For reconciliation, the same GitHub job must supply a second fresh OIDC token
+with audience `sts.amazonaws.com`; both tokens must carry the same `run_id`,
+`run_attempt`, and nonempty `check_run_id`. The backend exchanges it with
+regional STS for the existing `SecureWiseGitHubDeployment` role and applies an
+inline session policy allowing only `ec2:DescribeInstances` in `eu-central-1`.
+It verifies account, role session and instance identity before using EC2 data.
+Render needs outbound HTTPS access to GitHub's OIDC JWKS, regional STS and EC2
+endpoints. Do not log either OIDC token or the
+`X-SecureWise-AWS-OIDC-Token` header. The role trust policy must allow the
+production environment subject and `sts.amazonaws.com` audience; the role's
+effective permissions must allow `ec2:DescribeInstances`. If GitHub does not
+issue `check_run_id`, reconciliation fails closed.
+
+Before applying the remaining lifecycle infrastructure, inspect these exact
+AWS resources without exposing credentials:
+
+- IAM `GetRole` for `SecureWiseGitHubDeployment`: inspect
+  `AssumeRolePolicyDocument` and `MaxSessionDuration`; use
+  `ListRolePolicies`/`GetRolePolicy` and
+  `ListAttachedRolePolicies`/`GetPolicyVersion` to verify its effective EC2 and
+  SSM permissions and any permissions boundary.
+- EC2 `DescribeLaunchTemplateVersions` for
+  `lt-084263eca0ebfea92`, version `5`: independently review the decoded
+  `LaunchTemplateData.UserData`, its SHA-256, and whether startup prevents
+  worker claims until fencing and readiness checks succeed. Do not copy
+  bootstrap secrets into tickets, logs or source control.
+- SSM `DescribeDocument` and `GetDocument` for `SecureWiseDeployWorkers`:
+  inspect the active numeric version, hash and content before modifying its
+  deployment-lock coordination.
+- EventBridge Scheduler `ListSchedules` in group `securewise-workers`, followed
+  by `GetSchedule` for each matching schedule: inspect `State`,
+  `ScheduleExpression`, `FlexibleTimeWindow`, `Target.Arn`, `Target.RoleArn`
+  and `Target.Input` so direct EC2 termination can be replaced safely.
+
 The deployment role requires `ec2:DescribeInstances`,
 `ec2:DescribeInstanceStatus`, and `ssm:DescribeInstanceInformation` for
 discovery and readiness, in addition to its existing SSM and STS permissions.
@@ -55,6 +125,54 @@ The version-controlled SSM document uses quiet Docker builds to reduce the
 chance that build progress displaces the health report in the bounded SSM
 command output. Review and promote that document version before relying on this
 workflow; changing the GitHub workflow does not update the AWS SSM document.
+
+### Dedicated provisioning GitHub App
+
+The Phase 2 provisioning integration is incomplete and is not connected to
+worker startup. Queued submissions persist a deduplicated reconciliation
+request, but nothing consumes it yet. The restricted dispatch helper does not
+itself provision an instance or reconcile uncertain dispatches.
+
+For the future event-driven integration, create a separate GitHub App and
+install it on **only** `roshanguptamca/gw-backend`. Grant repository
+**Actions: read and write** and **Metadata: read** only; do not broaden the
+existing read-only repository-scanning app. Disable the webhook if unused.
+Generate a private key and store the following only as protected Render
+backend environment variables:
+
+```text
+SECUREWISE_PROVISIONER_GITHUB_APP_ID
+SECUREWISE_PROVISIONER_GITHUB_INSTALLATION_ID
+SECUREWISE_PROVISIONER_GITHUB_PRIVATE_KEY
+```
+
+The helper requests a short-lived installation token restricted to
+`gw-backend` and dispatches only `securewise-worker-deployment.yml` on
+`main`. AWS authentication remains the existing GitHub Actions OIDC role.
+Do not enable provisioning until the persistent deduplication, termination
+reconciliation, idle scheduler and workflow provisioning paths are complete
+and tested. A network timeout or server error after dispatch is an uncertain
+outcome; do not retry it without reconciling the previous workflow.
+
+When that integration is implemented, a new submission during idle draining
+must cancel shutdown. Once termination is committed, submissions must receive
+HTTP 503 with `Retry-After: 30` until termination is confirmed. Clients must
+retry with the same idempotency key, preserving the submitted configuration;
+an uncertain EC2 termination must not permit replacement provisioning.
+
+The draft frontend retry sends `Idempotency-Key` on assessment submissions.
+Before rollout, an authorized administrator must verify that the backend CORS
+policy permits that request header and exposes `Retry-After`. The retry uses
+30 seconds when the response header is not exposed. Retry configuration,
+including any credentials, remains in browser memory only. The draft frontend can restore body-free start and retry actions after a reload
+using only the resource URL and idempotency key in session storage.
+Authenticated API and browser assessment submissions save only an allowlisted
+non-sensitive configuration and the original user-bound idempotency key.
+After a reload, the user must re-enter the same synthetic credentials and
+authorization reference and confirm authorization again. Credentials, usernames,
+and authorization references are never saved in browser storage. Session
+storage does not survive closing the tab, and other body-bearing submissions
+cannot be restored. Do not deploy the draft as a complete lifecycle solution.
 
 This deployment integration reuses the existing authenticated API request
 runner and pinned Playwright runner. It does not create workers or cloud

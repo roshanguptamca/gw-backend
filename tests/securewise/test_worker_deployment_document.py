@@ -116,10 +116,14 @@ def test_github_deployment_passes_expected_revision_to_ssm():
     assert aws_step["with"]["aws-region"] == "eu-central-1"
     assert "allowed-account-ids" not in aws_step["with"]
     assert step_names.index("Verify AWS account") < step_names.index("Discover existing worker")
+    assert step_names.index("Discover existing worker") < step_names.index("Reconcile missing worker")
     assert step_names.index("Discover existing worker") < step_names.index("Wait for worker readiness")
     assert step_names.index("Wait for worker readiness") < step_names.index("Refresh AWS credentials for deployment")
     assert step_names.index("Refresh AWS credentials for deployment") < step_names.index("Deploy and verify workers")
     readiness = next(step for step in deploy_job["steps"] if step.get("name") == "Wait for worker readiness")
+    reconciliation = next(step for step in deploy_job["steps"] if step.get("name") == "Reconcile missing worker")
+    assert reconciliation["if"] == "steps.worker.outputs.instance_id == ''"
+    assert reconciliation["run"] == "python3 scripts/reconcile_securewise_worker.py"
     assert "aws ec2 wait instance-status-ok" in readiness["run"]
     assert "describe-instance-information" in readiness["run"]
     refreshed = next(
@@ -146,7 +150,12 @@ def test_github_deployment_passes_expected_revision_to_ssm():
 
 
 def test_worker_discovery_requires_a_unique_running_instance():
-    instance = {"InstanceId": "i-" + "a" * 17, "State": {"Name": "running"}}
+    instance = {
+        "InstanceId": "i-" + "a" * 17,
+        "State": {"Name": "running"},
+        "Tags": [{"Key": key, "Value": value} for key, value in discover_securewise_worker.REQUIRED_TAGS.items()],
+        "LaunchTemplate": {"LaunchTemplateId": "lt-084263eca0ebfea92", "Version": "4"},
+    }
     response = {"Reservations": [{"Instances": [instance]}]}
     assert discover_securewise_worker.select_worker(response)[0] == instance["InstanceId"]
     instance["State"]["Name"] = "stopped"
@@ -155,6 +164,23 @@ def test_worker_discovery_requires_a_unique_running_instance():
     with pytest.raises(ValueError, match="Multiple tagged workers"):
         discover_securewise_worker.select_worker(response)
     assert discover_securewise_worker.select_worker({"Reservations": []})[0] is None
+
+
+def test_worker_discovery_rejects_unverified_template_and_tags():
+    instance = {
+        "InstanceId": "i-" + "a" * 17,
+        "State": {"Name": "running"},
+        "Tags": [{"Key": key, "Value": value} for key, value in discover_securewise_worker.REQUIRED_TAGS.items()],
+        "LaunchTemplate": {"LaunchTemplateId": "lt-084263eca0ebfea92", "Version": "4"},
+    }
+    response = {"Reservations": [{"Instances": [instance]}]}
+    instance["LaunchTemplate"]["Version"] = "6"
+    with pytest.raises(ValueError, match="identity"):
+        discover_securewise_worker.select_worker(response)
+    instance["LaunchTemplate"]["Version"] = "4"
+    instance["Tags"].pop()
+    with pytest.raises(ValueError, match="identity"):
+        discover_securewise_worker.select_worker(response)
 
 
 @pytest.mark.parametrize(
@@ -232,6 +258,7 @@ def test_worker_discovery_never_starts_or_provisions_instances(monkeypatch, tmp_
     assert "Name=tag:Project,Values=SecureWise" in seen[0]
     assert "Name=tag:Environment,Values=production" in seen[0]
     assert "Name=tag:Name,Values=securewise-prod-worker-01" in seen[0]
+    assert "Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down" in seen[0]
     assert "deployment deferred" in (tmp_path / "summary").read_text()
     assert all("describe-instances" in command for command in seen)
 

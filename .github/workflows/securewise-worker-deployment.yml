@@ -83,6 +83,10 @@ jobs:
           EXPECTED_REVISION: ${{ steps.revision.outputs.revision }}
         run: python3 scripts/discover_securewise_worker.py
 
+      - name: Reconcile missing worker
+        if: steps.worker.outputs.instance_id == ''
+        run: python3 scripts/reconcile_securewise_worker.py
+
       - name: Wait for worker readiness
         if: steps.worker.outputs.instance_id != ''
         env:

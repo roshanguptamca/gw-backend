@@ -7,6 +7,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+REQUIRED_TAGS = {
+    "Project": "SecureWise",
+    "Environment": "production",
+    "Name": "securewise-prod-worker-01",
+}
+
 
 def select_worker(response):
     instances = [instance for reservation in response["Reservations"] for instance in reservation["Instances"]]
@@ -18,6 +24,18 @@ def select_worker(response):
     instance_id = instance["InstanceId"]
     if not re.fullmatch(r"i-[0-9a-f]{8}(?:[0-9a-f]{9})?", instance_id):
         raise ValueError("EC2 returned an invalid instance ID.")
+    tags = instance.get("Tags", [])
+    tag_values = {tag["Key"]: tag["Value"] for tag in tags}
+    template = instance.get("LaunchTemplate", {})
+    if (
+        len(tag_values) != len(tags)
+        or any(tag_values.get(key) != value for key, value in REQUIRED_TAGS.items())
+        or not isinstance(template, dict)
+        or template.get("LaunchTemplateId") != "lt-084263eca0ebfea92"
+        or template.get("Version") not in {"4", "5"}
+        or template.get("LaunchTemplateName", "securewise-prod-worker-draft") != "securewise-prod-worker-draft"
+    ):
+        raise ValueError("Worker tags or launch template identity could not be verified.")
     state = instance["State"]["Name"]
     if state != "running":
         return None, f"Tagged worker is {state}; starting it is not configured safely."
@@ -33,7 +51,7 @@ def main():
         "Name=tag:Project,Values=SecureWise",
         "Name=tag:Environment,Values=production",
         "Name=tag:Name,Values=securewise-prod-worker-01",
-        "Name=instance-state-name,Values=pending,running,stopping,stopped",
+        "Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down",
         "--output",
         "json",
     ]

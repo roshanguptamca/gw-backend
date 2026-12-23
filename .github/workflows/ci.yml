@@ -155,6 +155,8 @@ jobs:
           python -m pytest
           tests/securewise/test_runners.py::test_two_workers_starting_together_claim_at_most_one_assessment
           tests/securewise/test_runners.py::test_global_queue_slot_serializes_different_workers
+          tests/securewise/test_assessment_idempotency.py::test_concurrent_submissions_with_same_key_create_one_scan
+          tests/securewise/test_worker_lifecycle_concurrency.py
           -v --tb=short -p no:cacheprovider
 
   # ── 3. Django deploy check ───────────────────────────────────────────────

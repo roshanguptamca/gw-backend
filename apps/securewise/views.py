@@ -78,6 +78,7 @@ from .serializers import (
 )
 from .services import github_app, url_security
 from .services.ai_recommendation import generate_ai_fix_suggestion
+from .services.assessment_idempotency import idempotent_assessment
 from .services.github_actions import GitHubActionError, create_github_issue, create_github_pr
 from .services.report import generate_report
 from .services.report_render import render_report_html, render_report_pdf
@@ -89,6 +90,7 @@ from .services.repository import (
     validate_url_format,
 )
 from .services.worker import _SCAN_ACTIVE_STATUSES
+from .services.worker_lifecycle import record_queued_assessment, record_submission
 
 logger = logging.getLogger(__name__)
 
@@ -1569,6 +1571,7 @@ class ScanViewSet(viewsets.ModelViewSet):
             }
         )
 
+    @idempotent_assessment()
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -1577,6 +1580,7 @@ class ScanViewSet(viewsets.ModelViewSet):
         return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
 
     @action(detail=False, methods=["post"], url_path="public-https-check")
+    @idempotent_assessment(public_check=True)
     @transaction.atomic
     def public_https_check(self, request):
         """Queue a bounded, credential-free public metadata check, not an assessment."""
@@ -1620,6 +1624,7 @@ class ScanViewSet(viewsets.ModelViewSet):
             or checks.filter(status__in=("queued", *_SCAN_ACTIVE_STATUSES)).count() >= 10
         ):
             return Response({"detail": "Public check quota reached. Try again later."}, status=429)
+        record_submission()
         scan = SecureWiseScan.objects.create(
             organization=project.organization,
             project=project,
@@ -1633,6 +1638,7 @@ class ScanViewSet(viewsets.ModelViewSet):
                 "active_tests": False,
             },
         )
+        record_queued_assessment()
         SecureWiseAuditLog.objects.create(
             organization=project.organization,
             user=request.user,
@@ -1644,6 +1650,7 @@ class ScanViewSet(viewsets.ModelViewSet):
         return Response({"id": str(scan.id), "status": scan.status, "target_url": url}, status=201)
 
     @action(detail=True, methods=["post"])
+    @idempotent_assessment()
     @transaction.atomic
     def start(self, request, pk=None):
         scan = self.get_object()
@@ -1656,6 +1663,7 @@ class ScanViewSet(viewsets.ModelViewSet):
         block_reason = self._url_authorization_block(scan)
         if block_reason:
             return Response({"detail": block_reason, "status": "blocked"}, status=409)
+        record_submission()
         runner_block_reason = self._runner_selection_block(scan)
         if runner_block_reason:
             return Response(
@@ -1667,6 +1675,7 @@ class ScanViewSet(viewsets.ModelViewSet):
             )
         scan.status = "queued"
         scan.save(update_fields=["status"])
+        record_queued_assessment()
         serializer = self.get_serializer(scan)
         return Response(serializer.data)
 
@@ -1685,6 +1694,7 @@ class ScanViewSet(viewsets.ModelViewSet):
         return Response({"detail": "Scan cancelled.", "status": "cancelled"})
 
     @action(detail=True, methods=["post"])
+    @idempotent_assessment()
     @transaction.atomic
     def retry(self, request, pk=None):
         """
@@ -1715,6 +1725,7 @@ class ScanViewSet(viewsets.ModelViewSet):
         block_reason = self._url_authorization_block(scan)
         if block_reason:
             return Response({"detail": block_reason, "status": "blocked"}, status=409)
+        record_submission()
         runner_block_reason = self._runner_selection_block(scan)
         if runner_block_reason:
             return Response(
@@ -1745,6 +1756,7 @@ class ScanViewSet(viewsets.ModelViewSet):
                 "quality_gate_passed",
             ]
         )
+        record_queued_assessment()
         SecureWiseAuditLog.objects.create(
             organization=scan.organization,
             user=request.user,
@@ -1890,6 +1902,10 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
             .prefetch_related("scope", "test_cases__executions__evidence", "proposals")
         )
 
+    @idempotent_assessment()
+    def create(self, request, *args, **kwargs):
+        return super().create(request, *args, **kwargs)
+
     def perform_create(self, serializer):
         project = serializer.validated_data["project"]
         membership = _membership(self.request.user, project.organization)
@@ -1929,6 +1945,7 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
         return Response({"detail": "AutoPentest session cancelled.", "status": session.status})
 
     @action(detail=True, methods=["post"])
+    @idempotent_assessment()
     @transaction.atomic
     def retry(self, request, pk=None):
         session = self.get_object()
@@ -1963,6 +1980,7 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_409_CONFLICT,
             )
 
+        record_submission()
         if session.mode == "security_planning":
             session.proposals.all().delete()
             session.security_inventory = {}
@@ -1991,6 +2009,7 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
                 "updated_at",
             ]
         )
+        record_queued_assessment()
         _audit(
             request.user,
             "pentest_session_retried",
@@ -2004,6 +2023,8 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
         return Response(PentestSessionSerializer(session, context={"request": request}).data, status=202)
 
     @action(detail=True, methods=["post"], url_path="execute-approved")
+    @idempotent_assessment()
+    @transaction.atomic
     def execute_approved(self, request, pk=None):
         session = self.get_object()
         membership = _membership(request.user, session.organization)
@@ -2016,6 +2037,7 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
         approved = session.proposals.filter(approval_status="approved", executable=True)
         if not approved.exists():
             return Response({"detail": "Approve at least one supported proposal before execution."}, status=400)
+        record_submission()
         session.mode = "approved_tests"
         session.status = "queued"
         session.progress = 0
@@ -2035,6 +2057,7 @@ class PentestSessionViewSet(viewsets.ModelViewSet):
                 "updated_at",
             ]
         )
+        record_queued_assessment()
         _audit(
             request.user,
             "pentest_execution_queued",

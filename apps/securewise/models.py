@@ -777,6 +777,83 @@ class SecureWiseExecutionLease(models.Model):
         ]
 
 
+class SecureWiseWorkerLifecycle(models.Model):
+    """Persistent control-plane state for the single EC2 worker."""
+
+    key = models.CharField(max_length=20, primary_key=True, default="global")
+    state = models.CharField(max_length=24, default="unknown")
+    instance_id = models.CharField(max_length=32, blank=True)
+    idle_since = models.DateTimeField(null=True, blank=True)
+    transition_token = models.CharField(max_length=64, blank=True)
+    deployment_token = models.CharField(max_length=64, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(key="global"),
+                name="sw_worker_lifecycle_global_singleton",
+            )
+        ]
+
+
+class SecureWiseWorkerProvisioningRequest(models.Model):
+    """Durable singleton request to reconcile a missing assessment worker."""
+
+    key = models.CharField(max_length=20, primary_key=True, default="global")
+    request_id = models.UUIDField(default=uuid.uuid4, editable=False)
+    state = models.CharField(max_length=20, default="pending")
+    attempts = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(key="global"),
+                name="sw_worker_provisioning_global_singleton",
+            )
+        ]
+
+
+class SecureWiseLifecycleOIDCUse(models.Model):
+    """Single-use GitHub Actions identity token identifier."""
+
+    digest = models.CharField(max_length=64, primary_key=True)
+    expires_at = models.DateTimeField(db_index=True)
+
+
+class SecureWiseLifecycleOperation(models.Model):
+    """Persist the workflow owner and fence for a lifecycle operation."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    kind = models.CharField(max_length=24)
+    state = models.CharField(max_length=24)
+    instance_id = models.CharField(max_length=32)
+    workflow_run_id = models.CharField(max_length=32)
+    workflow_run_attempt = models.CharField(max_length=16)
+    fencing_token = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class SecureWiseAssessmentIdempotency(models.Model):
+    """Records successful assessment submissions without storing their inputs."""
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    scope = models.CharField(max_length=255)
+    key_digest = models.CharField(max_length=64)
+    request_digest = models.CharField(max_length=64)
+    resource_id = models.CharField(max_length=64, blank=True)
+    response_status = models.PositiveSmallIntegerField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=("user", "scope", "key_digest"), name="sw_assessment_idempotency_unique")
+        ]
+
+
 class SecureWiseAssessmentRuntime(models.Model):
     """Fenced process/runtime inventory used to prevent unsafe lease recovery."""
 
