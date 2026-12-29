@@ -41,6 +41,9 @@ urlpatterns = [
     path("api/redoc/", SpectacularRedocView.as_view(url_name="schema"), name="redoc"),
 ]
 
+if settings.HOME_ROBO_ENABLED:
+    urlpatterns.insert(0, path("api/robo/v1/", include("apps.home_robo.urls")))
+
 if settings.DEBUG:
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
 else:

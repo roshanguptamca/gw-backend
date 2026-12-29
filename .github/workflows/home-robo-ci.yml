@@ -1,0 +1,43 @@
+name: Home Robo isolation checks
+on:
+  pull_request:
+    paths:
+      - 'apps/home_robo/**'
+      - 'tests/home_robo/**'
+      - 'guidewisey/settings.py'
+      - 'guidewisey/urls.py'
+      - '.github/workflows/home-robo-ci.yml'
+      - 'scripts/home_robo_simulator.py'
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    env:
+      ENV: DEV
+      HOME_ROBO_ENABLED: "false"
+      FUTUREWISE_DISABLE_SCHEDULER: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python manage.py makemigrations home_robo --check --dry-run
+      - run: python -m pytest tests/home_robo --migrations --create-db
+      - run: python manage.py check
+  buddy-regression:
+    runs-on: ubuntu-latest
+    env:
+      ENV: DEV
+      HOME_ROBO_ENABLED: "false"
+      FUTUREWISE_DISABLE_SCHEDULER: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m pytest tests/speaking_buddy

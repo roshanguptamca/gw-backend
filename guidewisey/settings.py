@@ -78,6 +78,7 @@ INSTALLED_APPS = [
     "apps.files",
     "apps.templates_app",
     "apps.speaking_buddy.apps.SpeakingBuddyConfig",
+    "apps.home_robo.apps.HomeRoboConfig",
     "apps.marketplace.apps.MarketplaceConfig",
     "apps.securewise.apps.SecureWiseConfig",
     "django_apscheduler",
@@ -741,3 +742,6 @@ MARKETPLACE_AI_GUEST_CHECKOUT_SHOPS = _env_list("MARKETPLACE_AI_GUEST_CHECKOUT_S
 
 # Server-only key; restrict to Places API (New) in Google Cloud.
 GOOGLE_PLACES_API_KEY = os.getenv("GOOGLE_PLACES_API_KEY", "")
+
+# Home Robo is opt-in; its API remains disabled by default.
+HOME_ROBO_ENABLED = os.getenv("HOME_ROBO_ENABLED", "false").lower() == "true"
